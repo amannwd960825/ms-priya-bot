@@ -144,6 +144,22 @@ async function isGroupAdmin(env, chatId, userId) {
 async function groupNotice(env, chatId, text) {
   return send(env, chatId, text);
 }
+async function resolveModerationTarget(env, chatId, msg, parts) {
+  if (msg.reply_to_message?.from?.id) return msg.reply_to_message.from.id;
+  const value = parts[1];
+  if (!value) return null;
+  if (/^\d+$/.test(value)) return Number(value);
+  if (value.startsWith("@")) {
+    try { const chat = await tg(env, "getChat", { chat_id: value }); return chat.id; } catch { return null; }
+  }
+  return null;
+}
+function parseDuration(value, fallback = 600) {
+  const m = String(value || "").toLowerCase().match(/^(\d+)(m|h|d|w)$/);
+  if (!m) return fallback;
+  const n = Number(m[1]);
+  return Math.max(60, Math.min(n * ({m:60,h:3600,d:86400,w:604800}[m[2]]), 366 * 86400));
+}
 async function handleGroupMessage(env, msg, raw) {
   const chatId = msg.chat.id, user = msg.from;
   const settings = await groupSettings(env, chatId);
@@ -153,18 +169,19 @@ async function handleGroupMessage(env, msg, raw) {
     await groupNotice(env, chatId, `🤖 <b>MS PRIYA BOT – Group Help</b>
 
 Member: /report (reply), /rules, /get NAME, /notes, /id
-Admin: /warn, /mute 10, /unmute, /ban, /kick, /tempban 1d, /unban USER_ID, /del, /purge 20, /pin, /unpin, /lock, /unlock, /lock media, /unlock media, /admins, /reports on/off, /antispam on/off, /filterlinks on/off, /setrules TEXT, /save NAME TEXT, /clear NAME, /filter WORD, /unfilter WORD, /filters, /welcome on/off, /setwelcome TEXT, /goodbye on/off, /setgoodbye TEXT`);
+Admin: /warn, /ban, /dban, /sban, /tban 4m|3h|6d|5w, /unban, /mute, /dmute, /smute, /tmute 4m|3h|6d|5w, /unmute, /kick, /dkick, /skick; Member: /kickme; /del, /purge 20, /pin, /unpin, /lock, /unlock, /lock media, /unlock media, /admins, /reports on/off, /antispam on/off, /filterlinks on/off, /setrules TEXT, /save NAME TEXT, /clear NAME, /filter WORD, /unfilter WORD, /filters, /welcome on/off, /setwelcome TEXT, /goodbye on/off, /setgoodbye TEXT`);
     return true;
   }
-  if ((raw === "/report" || raw === "/admin" || raw === "@admin") && msg.reply_to_message) {
+  const reportCommand = /^\/(report|admin)(?:@\w+)?(?:\s|$)/i.test(raw) || /^@admin(?:\s|$)/i.test(raw);
+  if (reportCommand) {
+    if (!msg.reply_to_message) { await groupNotice(env, chatId, "⚠️ Report karne ke liye us member ke message par reply karke /report ya @admin likhein."); return true; }
     if (!settings.reports) { await groupNotice(env, chatId, "ℹ️ Reports abhi OFF hain."); return true; }
-    if (senderIsAdmin) { await groupNotice(env, chatId, "Admins report command use nahi kar sakte."); return true; }
+    if (senderIsAdmin || await isGroupAdmin(env, chatId, msg.reply_to_message.from?.id)) { return true; }
     try {
-      const admins=await tg(env,"getChatAdministrators",{chat_id:chatId});
-      const tags=admins.filter(a=>!a.user.is_bot).map(a=>`<a href="tg://user?id=${a.user.id}">${esc(a.user.first_name||"Admin")}</a>`).join(" ");
-      await send(env,chatId,`🚨 ${tags}
-<b>New report</b> by <a href="tg://user?id=${user.id}">${esc(user.first_name||"Member")}</a>. Reported message ID: ${msg.reply_to_message.message_id}`,{reply_to_message_id:msg.message_id});
-    } catch { await groupNotice(env,chatId,"❌ Admin report bhejne mein problem hui."); }
+      const admins = await tg(env, "getChatAdministrators", { chat_id: chatId });
+      const tags = admins.filter(a => !a.user.is_bot).map(a => `<a href="tg://user?id=${a.user.id}">${esc(a.user.first_name || "Admin")}</a>`).join(" ");
+      await send(env, chatId, `🚨 ${tags}\n<b>New report</b>\nReporter: <a href="tg://user?id=${user.id}">${esc(user.first_name || "Member")}</a>\nReported: <a href="tg://user?id=${msg.reply_to_message.from?.id}">${esc(msg.reply_to_message.from?.first_name || "Member")}</a>\nMessage ID: <code>${msg.reply_to_message.message_id}</code>`, {reply_to_message_id:msg.message_id});
+    } catch (e) { await groupNotice(env, chatId, `❌ Report bhejne mein problem: ${esc(e.message)}`); }
     return true;
   }
   if (raw === "/id") {
@@ -186,10 +203,19 @@ ${esc(settings.rules||"Abhi rules set nahi hain.")}`); return true; }
 ${esc(note.text)}`:"Note nahi mila."); return true;
   }
 
+  if (raw.split(/\s+/)[0].split("@")[0].toLowerCase() === "/kickme") {
+    try {
+      await tg(env, "banChatMember", {chat_id:chatId,user_id:user.id});
+      await tg(env, "unbanChatMember", {chat_id:chatId,user_id:user.id,only_if_banned:true});
+      await groupNotice(env, chatId, "👢 Aapne khud ko group se kick kar diya.");
+    } catch (e) { await groupNotice(env, chatId, `❌ Kick nahi ho saka: ${esc(e.message)}`); }
+    return true;
+  }
+
   // Moderation commands are available only to Telegram group admins.
   if (raw.startsWith("/")) {
     const parts = raw.split(/\s+/), command = parts[0].split("@")[0].toLowerCase();
-    if (["/warn", "/mute", "/unmute", "/ban", "/kick", "/tempban", "/unban", "/del", "/purge", "/pin", "/unpin", "/lock", "/unlock", "/admins", "/antispam", "/filterlinks", "/welcome", "/setwelcome", "/reports", "/setrules", "/save", "/clear", "/filter", "/unfilter", "/filters", "/goodbye", "/setgoodbye"].includes(command)) {
+    if (["/warn", "/mute", "/unmute", "/ban", "/dban", "/sban", "/tban", "/tmute", "/dmute", "/smute", "/dkick", "/skick", "/kick", "/tempban", "/unban", "/del", "/purge", "/pin", "/unpin", "/lock", "/unlock", "/admins", "/antispam", "/filterlinks", "/welcome", "/setwelcome", "/reports", "/setrules", "/save", "/clear", "/filter", "/unfilter", "/filters", "/goodbye", "/setgoodbye"].includes(command)) {
       if (!senderIsAdmin) { await groupNotice(env, chatId, "⛔ Ye command sirf group admins use kar sakte hain."); return true; }
       if (command === "/admins") {
         try {
@@ -218,7 +244,7 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
         settings.filters=Array.isArray(settings.filters)?settings.filters:[]; settings.filters=command==="/filter"?[...new Set([...settings.filters,word])]:settings.filters.filter(x=>x!==word); await saveGroupSettings(env,chatId,settings); await groupNotice(env,chatId,"✅ Filter list update ho gayi."); return true;
       }
       if (command === "/filters") { await groupNotice(env,chatId,"🚫 <b>Filters</b>\n"+((settings.filters||[]).map(esc).join("\n")||"Koi filter nahi hai.")); return true; }
-      const target = msg.reply_to_message?.from?.id || (parts[1] && /^\d+$/.test(parts[1]) ? parts[1] : null);
+      const target = command === "/kickme" ? user.id : await resolveModerationTarget(env, chatId, msg, parts);
       if (command === "/antispam" || command === "/filterlinks" || command === "/welcome") {
         const value = (parts[1] || "").toLowerCase();
         if (!["on", "off"].includes(value)) { await groupNotice(env, chatId, `Use: ${command} on/off`); return true; }
@@ -267,33 +293,38 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
         return true;
       }
       if (!target) { await groupNotice(env, chatId, `Pehle member ke message par reply karein, phir ${command} use karein. /mute mein minutes bhi de sakte hain.`); return true; }
-      if (String(target) === String(user.id)) { await groupNotice(env, chatId, "Aap apne aap par ye action nahi kar sakte."); return true; }
+      if (String(target) === String(user.id) && command !== "/kickme") { await groupNotice(env, chatId, "Aap apne aap par ye action nahi kar sakte."); return true; }
       try {
         if (command === "/warn") {
           const wk = key(`warn:${chatId}:${target}`), count = Number(await env.KV_BINDING.get(wk) || 0) + 1;
           await env.KV_BINDING.put(wk, String(count), { expirationTtl: 30 * 86400 });
           await groupNotice(env, chatId, `⚠️ Member <code>${target}</code> ko warning di gayi. Total warnings: ${count}`);
           if (count >= 3) { await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages: false }, use_independent_chat_permissions: true, until_date: Math.floor(Date.now()/1000) + 600 }); await env.KV_BINDING.delete(wk); await groupNotice(env, chatId, "🔇 3 warnings ke baad member 10 minute mute hua."); }
-        } else if (command === "/mute") {
-          const minutes = Math.max(1, Math.min(10080, Number(msg.reply_to_message ? parts[1] : parts[2]) || 10));
-          await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }, use_independent_chat_permissions: true, until_date: Math.floor(Date.now()/1000) + minutes*60 });
-          await groupNotice(env, chatId, `🔇 Member <code>${target}</code> ${minutes} minute ke liye mute hua.`);
+        } else if (["/mute", "/tmute", "/dmute", "/smute"].includes(command)) {
+          const durationArg = msg.reply_to_message ? parts[1] : parts[2];
+          const seconds = parseDuration(durationArg, command === "/mute" ? 600 : 600);
+          await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages:false, can_send_audios:false, can_send_documents:false, can_send_photos:false, can_send_videos:false, can_send_video_notes:false, can_send_voice_notes:false, can_send_polls:false, can_send_other_messages:false, can_add_web_page_previews:false }, use_independent_chat_permissions:true, until_date:Math.floor(Date.now()/1000)+seconds });
+          if (command === "/dmute" && msg.reply_to_message) await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.reply_to_message.message_id});
+          if (command === "/smute") await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.message_id});
+          else if (command !== "/dmute") await groupNotice(env, chatId, `🔇 Member <code>${target}</code> ${Math.ceil(seconds/60)} minute ke liye mute hua.`);
         } else if (command === "/unmute") {
           await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages: true, can_send_audios: true, can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true, can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true }, use_independent_chat_permissions: true });
           await groupNotice(env, chatId, `🔊 Member <code>${target}</code> unmute ho gaya.`);
-        } else if (command === "/ban") {
-          await tg(env, "banChatMember", { chat_id: chatId, user_id: target }); await groupNotice(env, chatId, `🚫 Member <code>${target}</code> ban ho gaya.`);
-        } else if (command === "/kick" || command === "/tempban") {
-          const duration = (parts[1] || "1d").toLowerCase(), match = duration.match(/^(\d+)(m|h|d)$/);
-          const seconds = match ? Number(match[1]) * (match[2] === "m" ? 60 : match[2] === "h" ? 3600 : 86400) : 86400;
-          if (command === "/kick") {
-            await tg(env, "banChatMember", { chat_id:chatId, user_id:target });
-            await tg(env, "unbanChatMember", { chat_id:chatId, user_id:target, only_if_banned:true });
-            await groupNotice(env, chatId, `👢 Member <code>${target}</code> ko group se kick kiya.`);
-          } else {
-            await tg(env, "banChatMember", { chat_id:chatId, user_id:target, until_date:Math.floor(Date.now()/1000) + Math.min(seconds, 366*86400) });
-            await groupNotice(env, chatId, `⛔ Member <code>${target}</code> ko temporary ban kiya (${duration}).`);
-          }
+        } else if (["/ban", "/dban", "/sban", "/tban", "/tempban"].includes(command)) {
+          const durationArg = msg.reply_to_message ? parts[1] : parts[2];
+          const temporary = ["/tban", "/tempban"].includes(command) || ((command === "/sban") && !!durationArg);
+          const payload = {chat_id:chatId,user_id:target};
+          if (temporary) payload.until_date = Math.floor(Date.now()/1000) + parseDuration(durationArg, 86400);
+          await tg(env, "banChatMember", payload);
+          if (command === "/dban" && msg.reply_to_message) await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.reply_to_message.message_id});
+          if (command === "/sban") await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.message_id});
+          else if (command !== "/dban") await groupNotice(env, chatId, `🚫 Member <code>${target}</code> ${temporary ? "temporary ban" : "ban"} ho gaya.`);
+        } else if (["/kick", "/dkick", "/skick", "/kickme"].includes(command)) {
+          await tg(env, "banChatMember", {chat_id:chatId,user_id:target});
+          await tg(env, "unbanChatMember", {chat_id:chatId,user_id:target,only_if_banned:true});
+          if (command === "/dkick" && msg.reply_to_message) await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.reply_to_message.message_id});
+          if (command === "/skick") await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.message_id});
+          else if (command !== "/dkick") await groupNotice(env, chatId, `👢 Member <code>${target}</code> ko group se kick kiya.`);
         } else if (command === "/unban") {
           await tg(env, "unbanChatMember", { chat_id: chatId, user_id: target, only_if_banned: true }); await groupNotice(env, chatId, `✅ Member <code>${target}</code> unban ho gaya.`);
         }
