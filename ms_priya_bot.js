@@ -9,8 +9,9 @@ const CHANNEL_LINK = "https://t.me/FAN_GAMEXYT";
 const HELP_BOT = "@GAMEXHELP_BOT";
 const HELP_LINK = "https://t.me/GAMEXHELP_BOT";
 const P = "mspriya:v1:"; // isolated keys: does not overwrite old FAN GAMEX records
-const REFERRER_POINTS = 5;
+const REFERRER_POINTS = 10;
 const NEW_USER_POINTS = 10;
+const SECOND_LEVEL_POINTS = 0.1;
 const REDEEM_POINTS = 1000;
 const REDEEM_RUPEES = 50;
 const UPDATE_TTL = 86400;
@@ -69,7 +70,19 @@ async function completeJoin(env, user, chatId) {
       const referrer = await getJSON(env.KV_BINDING,key(`user:${ref}`));
       if (referrer) {
         const ok = await creditOnce(env,ref,REFERRER_POINTS,"referral",String(user.id));
-        if (ok) await send(env,ref,`🎉 Aapke referral ne channel join kar liya! Aapko <b>+${REFERRER_POINTS} points</b> mile.`);
+        if (ok) {
+          referrer.referrals = Number(referrer.referrals || 0) + 1;
+          await putJSON(env.KV_BINDING,key(`user:${ref}`),referrer);
+          await send(env,ref,`🎉 Aapke referral ne channel join kar liya! Aapko <b>+${REFERRER_POINTS} points</b> mile.`);
+        }
+        // Second level: when your invited friend invites someone else, you get 0.1 point.
+        const parentId = referrer.referrerId;
+        if (parentId && String(parentId) !== String(user.id) && String(parentId) !== String(ref)) {
+          const parentOk = await creditOnce(env,parentId,SECOND_LEVEL_POINTS,"level2",String(user.id));
+          if (parentOk) await send(env,parentId,`✨ Aapke referral ke referral ne join kiya! Aapko <b>+${SECOND_LEVEL_POINTS} point</b> mila.`);
+        }
+        u.referrerId = String(ref);
+        await putJSON(env.KV_BINDING,key(`user:${user.id}`),u);
       }
       await env.KV_BINDING.delete(key(`pendingref:${user.id}`));
     }
@@ -77,9 +90,23 @@ async function completeJoin(env, user, chatId) {
   } else await send(env,chatId,"✅ Aapka channel pehle se verify hai.",menu());
 }
 async function myPoints(env, chatId, userId) {
-  const u=await getJSON(env.KV_BINDING,key(`user:${userId}`),{points:0});
-  await send(env,chatId,`👤 <b>My Points</b>\n\n⭐ Balance: <b>${Number(u.points||0)} points</b>\n\n🎁 ${REDEEM_POINTS} points = ₹${REDEEM_RUPEES}`,menu());
+  const u=await getJSON(env.KV_BINDING,key(`user:${userId}`),{id:userId,points:0});
+  const name=esc(u.name || "Telegram User");
+  const username=u.username ? `@${esc(u.username)}` : "Not set";
+  const referrals=Number(u.referrals||0);
+  const created=u.created ? new Date(u.created).toLocaleDateString("en-IN",{day:"2-digit",month:"short",year:"numeric",timeZone:"Asia/Kolkata"}) : "—";
+  await send(env,chatId,`👤 <b>MY ACCOUNT</b>
+
+🪪 Name: <b>${name}</b>
+🔢 Telegram ID: <code>${userId}</code>
+🔗 Username: <b>${username}</b>
+⭐ Points Balance: <b>${Number(u.points||0).toFixed(1)}</b>
+👥 Successful Referrals: <b>${referrals}</b>
+📅 Joined: <b>${created}</b>
+
+🎁 Redeem: ${REDEEM_POINTS} points = ₹${REDEEM_RUPEES}`,menu());
 }
+
 function makeCode() { const chars="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; let s="MSP-"; for(let i=0;i<10;i++) s+=chars[Math.floor(Math.random()*chars.length)]; return s; }
 async function redeem(env, chatId, userId) {
   if (!(await requireJoin(env,chatId,userId))) return;
@@ -123,15 +150,19 @@ async function handleUpdate(env, update) {
     const parts=raw.split(/\s+/); const payload=parts[1]||"";
     if(payload.startsWith("ref_")){const ref=payload.slice(4);if(ref&&ref!==String(user.id)&&!(await env.KV_BINDING.get(key(`refused:${user.id}`)))) await env.KV_BINDING.put(key(`pendingref:${user.id}`),ref);}
     const u=await getJSON(env.KV_BINDING,key(`user:${user.id}`));
-    if(!u.joined){await send(env,chat,`👋 Welcome to <b>${BOT_NAME}</b>!\n\n📢 Points earn karne ke liye @FAN_GAMEXYT join karein.\n⭐ New user: ${NEW_USER_POINTS} points\n👥 Referral: ${REFERRER_POINTS} points`,menu());await requireJoin(env,chat,user.id);}
+    if(!u.joined){await send(env,chat,`👋 Welcome to <b>${BOT_NAME}</b>!\n\n📢 Points aur account menu unlock karne ke liye pehle @FAN_GAMEXYT join karein.`);await requireJoin(env,chat,user.id);}
     else await send(env,chat,`👋 Welcome back, ${esc(user.first_name)}!`,menu()); return;
   }
   if(raw==="/help"||raw==="🆘 Help & Support"||raw==="Help") {await send(env,chat,`🆘 <b>Help & Support</b>\n\nPoints, referral ya redeem mein problem hai? Hamare support bot par message karein: ${HELP_BOT}`,{inline_keyboard:[[{text:"💬 Open Help Bot",url:HELP_LINK}]]});return;}
   if(raw==="📢 Join Channel"){await requireJoin(env,chat,user.id);return;}
+  const accessUser=await getJSON(env.KV_BINDING,key(`user:${user.id}`));
+  if(!accessUser?.joined){await requireJoin(env,chat,user.id);return;}
   if(raw==="👤 My Points"||raw==="/points"){await myPoints(env,chat,user.id);return;}
   if(raw==="👥 Refer & Earn"||raw==="/refer"){
     const me=await tg(env,"getMe",{}); const link=`https://t.me/${me.username}?start=ref_${user.id}`;
-    await send(env,chat,`👥 <b>Refer & Earn</b>\n\nApna referral link share karein:\n<code>${link}</code>\n\nDost ke channel join verify karne par aapko ${REFERRER_POINTS} points milenge.`,{inline_keyboard:[[{text:"📤 Share Referral Link",url:`https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent("Join karo aur points earn karo!")}`}]]});return;
+    await send(env,chat,`👥 <b>Refer & Earn</b>\n\nApna referral link share karein:\n<code>${link}</code>\n\nDost ke channel join verify karne par aapko ${REFERRER_POINTS} points milenge.
+Aapke dost ke invite par uske dost ke join karne se aapko ${SECOND_LEVEL_POINTS} point milega.
+Naye user ko ${NEW_USER_POINTS} welcome points milenge.`,{inline_keyboard:[[{text:"📤 Share Referral Link",url:`https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent("Join karo aur points earn karo!")}`}]]});return;
   }
   if(raw==="🎁 Redeem"||raw==="/redeem"){await redeem(env,chat,user.id);return;}
   if(raw==="🏆 Leaderboard"||raw==="/top"){await leaderboard(env,chat);return;}
