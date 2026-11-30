@@ -66,7 +66,12 @@ const GROUP_COMMANDS = [
   { command: "unpin", description: "Pinned message unpin" },
   { command: "lock", description: "Group lock karein" },
   { command: "unlock", description: "Group unlock karein" },
-  { command: "admins", description: "Group admins list" }
+  { command: "admins", description: "Group admins list" },
+  { command: "info", description: "Member ki basic info (reply)" },
+  { command: "warns", description: "Member ki warnings dekhein (reply)" },
+  { command: "resetwarns", description: "Member ki warnings reset (reply)" },
+  { command: "promote", description: "Member ko admin promote (reply)" },
+  { command: "demote", description: "Member ka admin role hatayein (reply)" }
 ];
 async function registerCommandMenus(env) {
   await tg(env, "setMyCommands", { commands: PRIVATE_COMMANDS, scope: { type: "all_private_chats" } });
@@ -188,7 +193,8 @@ async function redeem(env, chatId, userId) {
 }
 // Group moderation helpers (separate KV namespace; points/referral data stays untouched).
 async function groupSettings(env, chatId) {
-  return await getJSON(env.KV_BINDING, key(`group:${chatId}`), { welcome: true, antispam: true, linkFilter: false, welcomeText: "👋 Welcome {name}! Group mein rules follow karein.", goodbye: true, goodbyeText: "👋 {name} group se chale gaye.", reports: true, rules: "Group ke sabhi members ek dusre ka samman karein. Spam aur abuse mana hai." });
+  const defaults = { welcome: true, antispam: true, linkFilter: false, welcomeText: "👋 Welcome {name}! Group mein rules follow karein.", goodbye: true, goodbyeText: "👋 {name} group se chale gaye.", reports: true, rules: "Group ke sabhi members ek dusre ka samman karein. Spam aur abuse mana hai.", filters: [] };
+  return { ...defaults, ...(await getJSON(env.KV_BINDING, key(`group:${chatId}`), {})) };
 }
 async function saveGroupSettings(env, chatId, settings) {
   await putJSON(env.KV_BINDING, key(`group:${chatId}`), settings);
@@ -226,8 +232,41 @@ async function handleGroupMessage(env, msg, raw) {
   if (raw === "/help" || raw.startsWith("/help@")) {
     await groupNotice(env, chatId, `🤖 <b>MS PRIYA BOT – Group Help</b>
 
-Member: /report (reply), /rules, /get NAME, /notes, /id
-Admin: /warn, /ban, /dban, /sban, /tban 4m|3h|6d|5w, /unban, /mute, /dmute, /smute, /tmute 4m|3h|6d|5w, /unmute, /kick, /dkick, /skick; Member: /kickme; /del, /purge 20, /pin, /unpin, /lock, /unlock, /lock media, /unlock media, /admins, /reports on/off, /antispam on/off, /filterlinks on/off, /setrules TEXT, /save NAME TEXT, /clear NAME, /filter WORD, /unfilter WORD, /filters, /welcome on/off, /setwelcome TEXT, /goodbye on/off, /setgoodbye TEXT`);
+👥 <b>Members</b>
+/report (reply) — Admin ko report
+/admin (reply) ya @admin — Admin alert
+/rules — Group rules
+/id — Chat aur user ID
+/info (reply) — Member info
+/warns (reply) — Warning count
+/kickme — Khud group se leave
+/get NAME, /notes — Saved notes
+
+🛡 <b>Admins</b>
+/warn (reply) — Warning; 3 warnings par 10-minute mute
+/resetwarns (reply) — Warnings reset
+/mute (reply) 10m — Mute
+/tmute (reply) 2h — Timed mute
+/dmute (reply) — Mute aur replied message delete
+/smute (reply) — Silent mute
+/unmute (reply) — Unmute
+/ban (reply), /tban (reply) 2d — Ban / temporary ban
+/dban, /sban, /unban — Ban tools
+/kick, /dkick, /skick — Kick tools
+/promote (reply), /demote (reply) — Admin role manage
+/del (reply), /purge (reply) 20 — Delete messages
+/pin (reply), /unpin (reply) — Pin tools
+/lock, /unlock, /lock media, /unlock media
+/admins — Admin list
+
+⚙️ <b>Settings</b>
+/antispam on|off
+/filterlinks on|off
+/filter WORD, /unfilter WORD, /filters
+/welcome on|off, /setwelcome TEXT
+/goodbye on|off, /setgoodbye TEXT
+/reports on|off, /setrules TEXT
+/save NAME TEXT, /get NAME, /clear NAME`);
     return true;
   }
   const reportCommand = /^\/(report|admin)(?:@\w+)?(?:\s|$)/i.test(raw) || /^@admin(?:\s|$)/i.test(raw);
@@ -261,6 +300,19 @@ ${esc(settings.rules||"Abhi rules set nahi hain.")}`); return true; }
 ${esc(note.text)}`:"Note nahi mila."); return true;
   }
 
+  const earlyCommand = raw.split(/\s+/)[0].split("@")[0].toLowerCase();
+  if (earlyCommand === "/info" || earlyCommand === "/warns") {
+    const targetUser = msg.reply_to_message?.from || user;
+    const warnCount = Number(await env.KV_BINDING.get(key(`warn:${chatId}:${targetUser.id}`)) || 0);
+    if (earlyCommand === "/warns") {
+      await groupNotice(env, chatId, `⚠️ <a href="tg://user?id=${targetUser.id}">${esc(targetUser.first_name || "Member")}</a> ki warnings: <b>${warnCount}</b>`);
+    } else {
+      const username = targetUser.username ? `@${esc(targetUser.username)}` : "Not set";
+      await groupNotice(env, chatId, `👤 <b>Member Info</b>\nName: ${esc([targetUser.first_name,targetUser.last_name].filter(Boolean).join(" ") || "Member")}\nUsername: ${username}\nID: <code>${targetUser.id}</code>\nWarnings: <b>${warnCount}</b>`);
+    }
+    return true;
+  }
+
   if (raw.split(/\s+/)[0].split("@")[0].toLowerCase() === "/kickme") {
     try {
       await tg(env, "banChatMember", {chat_id:chatId,user_id:user.id});
@@ -273,8 +325,27 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
   // Moderation commands are available only to Telegram group admins.
   if (raw.startsWith("/")) {
     const parts = raw.split(/\s+/), command = parts[0].split("@")[0].toLowerCase();
-    if (["/warn", "/mute", "/unmute", "/ban", "/dban", "/sban", "/tban", "/tmute", "/dmute", "/smute", "/dkick", "/skick", "/kick", "/tempban", "/unban", "/del", "/purge", "/pin", "/unpin", "/lock", "/unlock", "/admins", "/antispam", "/filterlinks", "/welcome", "/setwelcome", "/reports", "/setrules", "/save", "/clear", "/filter", "/unfilter", "/filters", "/goodbye", "/setgoodbye"].includes(command)) {
+    if (["/warn", "/mute", "/unmute", "/ban", "/dban", "/sban", "/tban", "/tmute", "/dmute", "/smute", "/dkick", "/skick", "/kick", "/tempban", "/unban", "/del", "/purge", "/pin", "/unpin", "/lock", "/unlock", "/admins", "/antispam", "/filterlinks", "/welcome", "/setwelcome", "/reports", "/setrules", "/save", "/clear", "/filter", "/unfilter", "/filters", "/goodbye", "/setgoodbye", "/resetwarns", "/promote", "/demote"].includes(command)) {
       if (!senderIsAdmin) { await groupNotice(env, chatId, "⛔ Ye command sirf group admins use kar sakte hain."); return true; }
+      if (["/promote", "/demote"].includes(command)) {
+        const targetMember = msg.reply_to_message?.from?.id || (parts[1] && /^\d+$/.test(parts[1]) ? Number(parts[1]) : null);
+        if (!targetMember) { await groupNotice(env, chatId, `Member ke message par reply karke ${command} likhein.`); return true; }
+        try {
+          const permissions = command === "/promote"
+            ? { can_change_info: false, can_post_messages: false, can_edit_messages: false, can_delete_messages: true, can_invite_users: true, can_restrict_members: false, can_pin_messages: true, can_promote_members: false, can_manage_chat: false, can_manage_video_chats: false, is_anonymous: false }
+            : { can_change_info: false, can_post_messages: false, can_edit_messages: false, can_delete_messages: false, can_invite_users: false, can_restrict_members: false, can_pin_messages: false, can_promote_members: false, can_manage_chat: false, can_manage_video_chats: false, is_anonymous: false };
+          await tg(env, "promoteChatMember", { chat_id: chatId, user_id: targetMember, ...permissions });
+          await groupNotice(env, chatId, command === "/promote" ? `✅ <code>${targetMember}</code> ko limited admin rights diye.` : `✅ <code>${targetMember}</code> ka admin role hata diya.`);
+        } catch (e) { await groupNotice(env, chatId, `❌ Admin role change nahi hua: ${esc(e.message)}`); }
+        return true;
+      }
+      if (command === "/resetwarns") {
+        const targetMember = msg.reply_to_message?.from?.id || (parts[1] && /^\d+$/.test(parts[1]) ? Number(parts[1]) : null);
+        if (!targetMember) { await groupNotice(env, chatId, "Member ke message par reply karke /resetwarns likhein."); return true; }
+        await env.KV_BINDING.delete(key(`warn:${chatId}:${targetMember}`));
+        await groupNotice(env, chatId, `✅ <code>${targetMember}</code> ki warnings reset kar di gayi.`);
+        return true;
+      }
       if (command === "/admins") {
         try {
           const admins = await tg(env, "getChatAdministrators", { chat_id: chatId });
@@ -303,13 +374,6 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
       }
       if (command === "/filters") { await groupNotice(env,chatId,"🚫 <b>Filters</b>\n"+((settings.filters||[]).map(esc).join("\n")||"Koi filter nahi hai.")); return true; }
       const target = command === "/kickme" ? user.id : await resolveModerationTarget(env, chatId, msg, parts);
-      if (command === "/antispam" || command === "/filterlinks" || command === "/welcome") {
-        const value = (parts[1] || "").toLowerCase();
-        if (!["on", "off"].includes(value)) { await groupNotice(env, chatId, `Use: ${command} on/off`); return true; }
-        const field = command === "/antispam" ? "antispam" : command === "/filterlinks" ? "linkFilter" : "welcome";
-        settings[field] = value === "on"; await saveGroupSettings(env, chatId, settings);
-        await groupNotice(env, chatId, `✅ ${field} ${value === "on" ? "ON" : "OFF"} kar diya.`); return true;
-      }
       if (command === "/setwelcome") {
         const value = raw.slice(command.length).trim();
         if (!value) { await groupNotice(env, chatId, "Use: /setwelcome Welcome {name}! Group mein swagat hai."); return true; }
@@ -407,8 +471,10 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
     const matched=(settings.filters||[]).find(w=>w && raw.toLowerCase().includes(w));
     if (matched) { try { await tg(env,"deleteMessage",{chat_id:chatId,message_id:msg.message_id}); } catch {} return true; }
     // Optional link filter.
-    if (settings.linkFilter && /(https?:\/\/|www\.|t\.me\/|telegram\.me\/)/i.test(raw)) {
-      try { await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id }); } catch {}
+    const hasLinkEntity = [...(msg.entities || []), ...(msg.caption_entities || [])].some(e => e.type === "url" || e.type === "text_link");
+    const hasLinkText = /(https?:\/\/|www\.|t\.me\/|telegram\.me\/|bit\.ly\/|tinyurl\.com\/|discord\.gg\/)/i.test(raw);
+    if (settings.linkFilter && (hasLinkEntity || hasLinkText)) {
+      try { await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id }); } catch (e) { console.error("Link filter delete failed:", e.message); }
       return true;
     }
     // More than 5 messages in 8 seconds triggers a 1-minute mute.
