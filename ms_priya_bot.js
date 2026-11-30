@@ -61,10 +61,18 @@ async function creditOnce(env, userId, amount, reason, uniqueId) {
 }
 async function completeJoin(env, user, chatId) {
   const u = await ensureUser(env,user);
-  if (!(await joined(env,user.id))) { await send(env,chatId,"❌ Abhi channel join confirm nahi hua. Join karke dobara Verify karein."); return; }
+  if (!(await joined(env,user.id))) {
+    await send(env,chatId,"❌ Abhi channel join confirm nahi hua. Pehle channel join karein, phir Verify Join dabayein.",{
+      inline_keyboard:[[{text:"📢 Join FAN GAMEXYT",url:CHANNEL_LINK}],[{text:"🔄 Verify Again",callback_data:"verify_join"}]]
+    });
+    return;
+  }
   if (!u.joined) {
     u.joined = true; await putJSON(env.KV_BINDING,key(`user:${user.id}`),u);
     await creditOnce(env,user.id,NEW_USER_POINTS,"welcome",String(user.id));
+    // Reload after credit so referral metadata cannot overwrite the newly credited balance.
+    const refreshedUser = await getJSON(env.KV_BINDING,key(`user:${user.id}`));
+    if (refreshedUser) Object.assign(u,refreshedUser);
     const ref = await env.KV_BINDING.get(key(`pendingref:${user.id}`));
     if (ref && String(ref) !== String(user.id)) {
       const referrer = await getJSON(env.KV_BINDING,key(`user:${ref}`));
@@ -120,6 +128,104 @@ async function redeem(env, chatId, userId) {
   await send(env,chatId,`🎁 <b>Redeem request created!</b>\n\nYour Code: <code>${code}</code>\nValue: <b>₹${REDEEM_RUPEES}</b>\nStatus: <b>Pending admin approval</b>\n\nAdmin approval ke baad hi code valid hoga.`,menu());
   if(env.ADMIN_ID) await send(env,env.ADMIN_ID,`🧾 <b>New redeem request</b>\nUser: <code>${userId}</code>\nCode: <code>${code}</code>\nValue: ₹${REDEEM_RUPEES}`,{inline_keyboard:[[{text:"✅ Approve",callback_data:`approve:${code}`},{text:"❌ Reject",callback_data:`reject:${code}`}]]});
 }
+// Group moderation helpers (separate KV namespace; points/referral data stays untouched).
+async function groupSettings(env, chatId) {
+  return await getJSON(env.KV_BINDING, key(`group:${chatId}`), { welcome: true, antispam: true, linkFilter: false, welcomeText: "👋 Welcome {name}! Group mein rules follow karein." });
+}
+async function saveGroupSettings(env, chatId, settings) {
+  await putJSON(env.KV_BINDING, key(`group:${chatId}`), settings);
+}
+async function isGroupAdmin(env, chatId, userId) {
+  try {
+    const m = await tg(env, "getChatMember", { chat_id: chatId, user_id: userId });
+    return ["creator", "administrator"].includes(m.status);
+  } catch { return false; }
+}
+async function groupNotice(env, chatId, text) {
+  return send(env, chatId, text);
+}
+async function handleGroupMessage(env, msg, raw) {
+  const chatId = msg.chat.id, user = msg.from;
+  const settings = await groupSettings(env, chatId);
+  const senderIsAdmin = await isGroupAdmin(env, chatId, user.id);
+
+  // Moderation commands are available only to Telegram group admins.
+  if (raw.startsWith("/")) {
+    const parts = raw.split(/\s+/), command = parts[0].split("@")[0].toLowerCase();
+    if (["/warn", "/mute", "/unmute", "/ban", "/unban", "/antispam", "/filterlinks", "/welcome", "/setwelcome"].includes(command)) {
+      if (!senderIsAdmin) { await groupNotice(env, chatId, "⛔ Ye command sirf group admins use kar sakte hain."); return true; }
+      const target = msg.reply_to_message?.from?.id || (parts[1] && /^\d+$/.test(parts[1]) ? parts[1] : null);
+      if (command === "/antispam" || command === "/filterlinks" || command === "/welcome") {
+        const value = (parts[1] || "").toLowerCase();
+        if (!["on", "off"].includes(value)) { await groupNotice(env, chatId, `Use: ${command} on/off`); return true; }
+        const field = command === "/antispam" ? "antispam" : command === "/filterlinks" ? "linkFilter" : "welcome";
+        settings[field] = value === "on"; await saveGroupSettings(env, chatId, settings);
+        await groupNotice(env, chatId, `✅ ${field} ${value === "on" ? "ON" : "OFF"} kar diya.`); return true;
+      }
+      if (command === "/setwelcome") {
+        const value = raw.slice(command.length).trim();
+        if (!value) { await groupNotice(env, chatId, "Use: /setwelcome Welcome {name}! Group mein swagat hai."); return true; }
+        settings.welcomeText = value.slice(0, 500); await saveGroupSettings(env, chatId, settings);
+        await groupNotice(env, chatId, "✅ Welcome message update ho gaya. {name} naam ke liye use hoga."); return true;
+      }
+      if (!target) { await groupNotice(env, chatId, `Pehle member ke message par reply karein, phir ${command} use karein. /mute mein minutes bhi de sakte hain.`); return true; }
+      if (String(target) === String(user.id)) { await groupNotice(env, chatId, "Aap apne aap par ye action nahi kar sakte."); return true; }
+      try {
+        if (command === "/warn") {
+          const wk = key(`warn:${chatId}:${target}`), count = Number(await env.KV_BINDING.get(wk) || 0) + 1;
+          await env.KV_BINDING.put(wk, String(count), { expirationTtl: 30 * 86400 });
+          await groupNotice(env, chatId, `⚠️ Member <code>${target}</code> ko warning di gayi. Total warnings: ${count}`);
+          if (count >= 3) { await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages: false }, use_independent_chat_permissions: true, until_date: Math.floor(Date.now()/1000) + 600 }); await env.KV_BINDING.delete(wk); await groupNotice(env, chatId, "🔇 3 warnings ke baad member 10 minute mute hua."); }
+        } else if (command === "/mute") {
+          const minutes = Math.max(1, Math.min(10080, Number(parts[2] || parts[1] && !/^\d+$/.test(parts[1]) ? parts[2] : parts[1]) || 10));
+          await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false, can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false, can_send_other_messages: false, can_add_web_page_previews: false }, use_independent_chat_permissions: true, until_date: Math.floor(Date.now()/1000) + minutes*60 });
+          await groupNotice(env, chatId, `🔇 Member <code>${target}</code> ${minutes} minute ke liye mute hua.`);
+        } else if (command === "/unmute") {
+          await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages: true, can_send_audios: true, can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true, can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true }, use_independent_chat_permissions: true });
+          await groupNotice(env, chatId, `🔊 Member <code>${target}</code> unmute ho gaya.`);
+        } else if (command === "/ban") {
+          await tg(env, "banChatMember", { chat_id: chatId, user_id: target }); await groupNotice(env, chatId, `🚫 Member <code>${target}</code> ban ho gaya.`);
+        } else if (command === "/unban") {
+          await tg(env, "unbanChatMember", { chat_id: chatId, user_id: target, only_if_banned: true }); await groupNotice(env, chatId, `✅ Member <code>${target}</code> unban ho gaya.`);
+        }
+      } catch (e) { await groupNotice(env, chatId, `❌ Action nahi ho saka. Bot ko Delete Messages, Restrict Members aur Ban Users permissions ke saath admin banayein. (${esc(e.message)})`); }
+      return true;
+    }
+  }
+
+  // Welcome new group members.
+  if (msg.new_chat_members?.length && settings.welcome) {
+    for (const member of msg.new_chat_members) {
+      const name = esc([member.first_name, member.last_name].filter(Boolean).join(" ") || "friend");
+      await groupNotice(env, chatId, settings.welcomeText.replaceAll("{name}", name));
+    }
+  }
+
+  if (!senderIsAdmin && raw) {
+    // Optional link filter.
+    if (settings.linkFilter && /(https?:\/\/|www\.|t\.me\/|telegram\.me\/)/i.test(raw)) {
+      try { await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id }); } catch {}
+      return true;
+    }
+    // More than 5 messages in 8 seconds triggers a 1-minute mute.
+    if (settings.antispam) {
+      const sk = key(`spam:${chatId}:${user.id}`), now = Date.now();
+      const old = await getJSON(env.KV_BINDING, sk, []);
+      const recent = [...old.filter(t => now - t < 8000), now];
+      await putJSON(env.KV_BINDING, sk, recent);
+      if (recent.length > 5) {
+        try {
+          await tg(env, "restrictChatMember", { chat_id: chatId, user_id: user.id, permissions: { can_send_messages: false }, use_independent_chat_permissions: true, until_date: Math.floor(now/1000) + 60 });
+          await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+          await groupNotice(env, chatId, `🚫 <a href="tg://user?id=${user.id}">${esc(user.first_name)}</a> ko spam ke karan 1 minute mute kiya gaya.`);
+        } catch {}
+        await env.KV_BINDING.delete(sk);
+      }
+    }
+  }
+  return false;
+}
+
 async function leaderboard(env,chatId) {
   const listed=await env.KV_BINDING.list({prefix:key("user:")}); const users=[];
   for(const x of listed.keys){const u=await getJSON(env.KV_BINDING,x.name); if(u && u.joined) users.push(u);}
@@ -145,13 +251,24 @@ async function handleUpdate(env, update) {
   }
   const msg=update.message; if(!msg||!msg.from||!msg.chat)return;
   const user=msg.from, chat=msg.chat.id, raw=(msg.text||"").trim();
+  if (msg.chat.type === "group" || msg.chat.type === "supergroup") {
+    const handled = await handleGroupMessage(env, msg, raw);
+    if (handled || raw.startsWith("/")) return;
+    return; // Group messages are not processed as private points-menu commands.
+  }
   await ensureUser(env,user);
   if(raw.startsWith("/start")){
     const parts=raw.split(/\s+/); const payload=parts[1]||"";
     if(payload.startsWith("ref_")){const ref=payload.slice(4);if(ref&&ref!==String(user.id)&&!(await env.KV_BINDING.get(key(`refused:${user.id}`)))) await env.KV_BINDING.put(key(`pendingref:${user.id}`),ref);}
     const u=await getJSON(env.KV_BINDING,key(`user:${user.id}`));
-    if(!u.joined){await send(env,chat,`👋 Welcome to <b>${BOT_NAME}</b>!\n\n📢 Points aur account menu unlock karne ke liye pehle @FAN_GAMEXYT join karein.`);await requireJoin(env,chat,user.id);}
-    else await send(env,chat,`👋 Welcome back, ${esc(user.first_name)}!`,menu()); return;
+    if(!u.joined){
+      await send(env,chat,`👋 <b>Welcome to ${BOT_NAME}!</b>\n\n🔐 Bot ke Points, Account aur Referral Menu ko unlock karne ke liye pehle hamara official channel join karein.\n\n1️⃣ Join FAN GAMEXYT par tap karein.\n2️⃣ Channel join karne ke baad Verify Join dabayein.\n\n✅ Join verify hone ke baad hi main menu khulega.`,{
+        inline_keyboard:[
+          [{text:"📢 Join FAN GAMEXYT",url:CHANNEL_LINK}],
+          [{text:"✅ Verify Join",callback_data:"verify_join"}]
+        ]
+      });
+    } else await send(env,chat,`👋 Welcome back, ${esc(user.first_name)}!\n\nMain menu se apna option choose karein.`,menu()); return;
   }
   if(raw==="/help"||raw==="🆘 Help & Support"||raw==="Help") {await send(env,chat,`🆘 <b>Help & Support</b>\n\nPoints, referral ya redeem mein problem hai? Hamare support bot par message karein: ${HELP_BOT}`,{inline_keyboard:[[{text:"💬 Open Help Bot",url:HELP_LINK}]]});return;}
   if(raw==="📢 Join Channel"){await requireJoin(env,chat,user.id);return;}
@@ -178,7 +295,7 @@ export default {
     if(request.method==="GET"&&url.pathname==="/setup"){
       if(!env.SETUP_SECRET||url.searchParams.get("secret")!==env.SETUP_SECRET)return new Response("Unauthorized",{status:401});
       const hook=`${url.origin}/webhook/${env.WEBHOOK_SECRET}`;
-      const result=await tg(env,"setWebhook",{url:hook,allowed_updates:["message","callback_query"]});
+      const result=await tg(env,"setWebhook",{url:hook,allowed_updates:["message","callback_query","my_chat_member"]});
       return Response.json({ok:true,result});
     }
     if(request.method==="POST"&&url.pathname===`/webhook/${env.WEBHOOK_SECRET}`){
