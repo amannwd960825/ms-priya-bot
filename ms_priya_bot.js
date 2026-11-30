@@ -16,6 +16,64 @@ const REDEEM_POINTS = 500;
 const REDEEM_RUPEES = 50;
 const UPDATE_TTL = 86400;
 
+// Telegram slash-command menu shown when users tap the Menu button or type /.
+const PRIVATE_COMMANDS = [
+  { command: "start", description: "Bot start karein" },
+  { command: "help", description: "Help aur support" },
+  { command: "points", description: "Apne points dekhein" },
+  { command: "redeem", description: "Points redeem karein" },
+  { command: "refer", description: "Referral link paayein" },
+  { command: "top", description: "Leaderboard dekhein" }
+];
+const GROUP_COMMANDS = [
+  { command: "help", description: "Group commands ki help" },
+  { command: "report", description: "Admin ko message report karein (reply)" },
+  { command: "admin", description: "Admins ko report bhejein (reply)" },
+  { command: "reports", description: "Reports on/off (admin)" },
+  { command: "warn", description: "Member ko warning dein (reply)" },
+  { command: "mute", description: "Member ko mute karein (reply)" },
+  { command: "tmute", description: "Member ko time ke liye mute karein" },
+  { command: "dmute", description: "Mute aur replied message delete" },
+  { command: "smute", description: "Silent mute karein" },
+  { command: "unmute", description: "Member ka mute hatayein" },
+  { command: "ban", description: "Member ko ban karein (reply)" },
+  { command: "tban", description: "Member ko time ke liye ban karein" },
+  { command: "dban", description: "Ban aur replied message delete" },
+  { command: "sban", description: "Silent ban karein" },
+  { command: "unban", description: "Member ka ban hatayein" },
+  { command: "kick", description: "Member ko group se kick karein" },
+  { command: "dkick", description: "Kick aur replied message delete" },
+  { command: "skick", description: "Silent kick karein" },
+  { command: "kickme", description: "Khud group se leave/kick karein" },
+  { command: "antispam", description: "Antispam on/off (admin)" },
+  { command: "filterlinks", description: "Link filter on/off (admin)" },
+  { command: "welcome", description: "Welcome message on/off" },
+  { command: "setwelcome", description: "Welcome message set karein" },
+  { command: "goodbye", description: "Goodbye message on/off" },
+  { command: "setgoodbye", description: "Goodbye message set karein" },
+  { command: "rules", description: "Group rules dekhein" },
+  { command: "setrules", description: "Group rules set karein" },
+  { command: "save", description: "Note save karein" },
+  { command: "get", description: "Saved note dekhein" },
+  { command: "notes", description: "Saved notes list" },
+  { command: "clear", description: "Saved note delete karein" },
+  { command: "filter", description: "Word filter add karein" },
+  { command: "unfilter", description: "Word filter remove karein" },
+  { command: "filters", description: "Word filters list" },
+  { command: "del", description: "Replied message delete" },
+  { command: "purge", description: "Messages purge karein" },
+  { command: "pin", description: "Message pin karein" },
+  { command: "unpin", description: "Pinned message unpin" },
+  { command: "lock", description: "Group lock karein" },
+  { command: "unlock", description: "Group unlock karein" },
+  { command: "admins", description: "Group admins list" }
+];
+async function registerCommandMenus(env) {
+  await tg(env, "setMyCommands", { commands: PRIVATE_COMMANDS, scope: { type: "all_private_chats" } });
+  await tg(env, "setMyCommands", { commands: GROUP_COMMANDS, scope: { type: "all_group_chats" } });
+  await tg(env, "setChatMenuButton", { menu_button: { type: "commands" } });
+}
+
 async function tg(env, method, body) {
   const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
@@ -442,7 +500,10 @@ export default {
       if(!env.SETUP_SECRET||url.searchParams.get("secret")!==env.SETUP_SECRET)return new Response("Unauthorized",{status:401});
       const hook=`${url.origin}/webhook/${env.WEBHOOK_SECRET}`;
       const result=await tg(env,"setWebhook",{url:hook,allowed_updates:["message","callback_query","my_chat_member"]});
-      return Response.json({ok:true,result});
+      let commandMenu;
+      try { await registerCommandMenus(env); commandMenu = "registered"; }
+      catch (e) { commandMenu = `failed: ${e.message}`; }
+      return Response.json({ok:true,result,commandMenu});
     }
     if(request.method==="POST"&&url.pathname===`/webhook/${env.WEBHOOK_SECRET}`){
       let update;try{update=await request.json();}catch{return new Response("Bad JSON",{status:400});}
