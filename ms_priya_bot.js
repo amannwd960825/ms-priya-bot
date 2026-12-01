@@ -195,7 +195,7 @@ async function redeem(env, chatId, userId) {
 }
 // Group moderation helpers (separate KV namespace; points/referral data stays untouched).
 async function groupSettings(env, chatId) {
-  const defaults = { welcome: true, antispam: true, linkFilter: false, welcomeText: "👋 Welcome {name}! Group mein rules follow karein.", goodbye: true, goodbyeText: "👋 {name} group se chale gaye.", reports: true, rules: "Group ke sabhi members ek dusre ka samman karein. Spam aur abuse mana hai.", filters: [] };
+  const defaults = { welcome: true, antispam: true, linkFilter: false, forceJoinChannel: "", welcomeText: "👋 Welcome {name}! Group mein rules follow karein.", goodbye: true, goodbyeText: "👋 {name} group se chale gaye.", reports: true, rules: "Group ke sabhi members ek dusre ka samman karein. Spam aur abuse mana hai.", filters: [] };
   return { ...defaults, ...(await getJSON(env.KV_BINDING, key(`group:${chatId}`), {})) };
 }
 async function saveGroupSettings(env, chatId, settings) {
@@ -333,6 +333,8 @@ async function handleGroupMessage(env, msg, raw) {
 /welcome on|off, /setwelcome TEXT
 /goodbye on|off, /setgoodbye TEXT
 /reports on|off, /setrules TEXT
+/forcejoin @ChannelUsername — chat ke liye channel join zaroori
+/forcejoin off — Force Join band
 /save NAME TEXT, /get NAME, /clear NAME`);
     return true;
   }
@@ -392,6 +394,16 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
   // Moderation commands are available only to Telegram group admins.
   if (raw.startsWith("/")) {
     const parts = raw.split(/\s+/), command = parts[0].split("@")[0].toLowerCase();
+    if (command === "/forcejoin") {
+      if (!senderIsAdmin) { await groupNotice(env, chatId, "⛔ Sirf group admin Force Join setting badal sakte hain."); return true; }
+      const value = (parts[1] || "").trim();
+      if (value.toLowerCase() === "off") { settings.forceJoinChannel = ""; await saveGroupSettings(env, chatId, settings); await groupNotice(env, chatId, "✅ Force Join OFF kar diya. Ab members bina channel join kiye chat kar sakte hain."); return true; }
+      const channel = value.replace(/^https?:\/\/(www\.)?t\.me\//i, "").replace(/^@/, "").replace(/\/$/, "");
+      if (!/^[A-Za-z0-9_]{5,}$/.test(channel)) { await groupNotice(env, chatId, "Use: /forcejoin @ChannelUsername  ya  /forcejoin off"); return true; }
+      try { await tg(env, "getChat", { chat_id: "@" + channel }); } catch (e) { await groupNotice(env, chatId, "❌ Channel nahi mila. Public channel username check karein aur bot ko channel ka admin banayein."); return true; }
+      settings.forceJoinChannel = "@" + channel; await saveGroupSettings(env, chatId, settings);
+      await groupNotice(env, chatId, `✅ Force Join ON! Ab members ko chat karne se pehle <b>${esc(settings.forceJoinChannel)}</b> join karna hoga. Bot ko us channel ka admin bhi banayein.`); return true;
+    }
     if (["/warn", "/mute", "/unmute", "/ban", "/dban", "/sban", "/tban", "/tmute", "/dmute", "/smute", "/dkick", "/skick", "/kick", "/tempban", "/unban", "/del", "/purge", "/pin", "/unpin", "/lock", "/unlock", "/admins", "/antispam", "/filterlinks", "/welcome", "/setwelcome", "/reports", "/setrules", "/save", "/clear", "/filter", "/unfilter", "/filters", "/goodbye", "/setgoodbye", "/resetwarns", "/promote", "/demote"].includes(command)) {
       if (!senderIsAdmin) { await groupNotice(env, chatId, "⛔ Ye command sirf group admins use kar sakte hain."); return true; }
       if (["/promote", "/demote"].includes(command)) {
@@ -522,6 +534,26 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
     }
   }
 
+  // Optional per-group force-join gate. Non-members' messages are removed until they join the configured channel.
+  if (settings.forceJoinChannel && !senderIsAdmin && (raw || msg.caption) && !msg.new_chat_members?.length) {
+    let memberStatus = null;
+    try { memberStatus = await tg(env, "getChatMember", { chat_id: settings.forceJoinChannel, user_id: user.id }); } catch (e) {
+      console.error("Force-join membership check failed:", e.message);
+      await groupNotice(env, chatId, "⚠️ Channel join check abhi nahi ho pa raha. Admin se bot/channel settings check karwayein.");
+      return true;
+    }
+    if (!["member", "administrator", "creator"].includes(memberStatus.status)) {
+      try { await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id }); } catch (e) { console.error("Force-join message delete failed:", e.message); }
+      const reminderKey = key(`forcejoinremind:${chatId}:${user.id}`);
+      const lastReminder = Number(await env.KV_BINDING.get(reminderKey) || 0);
+      if (Date.now() - lastReminder > 30000) {
+        await env.KV_BINDING.put(reminderKey, String(Date.now()), { expirationTtl: 60 });
+        await send(env, chatId, `🔒 <a href="tg://user?id=${user.id}">${esc(user.first_name || "Member")}</a>, group mein chat karne ke liye pehle hamara channel join karein: <b>${esc(settings.forceJoinChannel)}</b>\n\nJoin karne ke baad Verify Join dabayein.`, { inline_keyboard: [[{ text: "📢 Join Channel", url: `https://t.me/${settings.forceJoinChannel.replace(/^@/, "")}` }], [{ text: "✅ Verify Join", callback_data: "forcejoin_verify" }]] });
+      }
+      return true;
+    }
+  }
+
   // Welcome new group members.
   if (msg.new_chat_members?.length && settings.welcome) {
     for (const member of msg.new_chat_members) {
@@ -618,9 +650,23 @@ async function leaderboard(env,chatId) {
 }
 async function handleUpdate(env, update) {
   if(update.callback_query){
-    const q=update.callback_query; await tg(env,"answerCallbackQuery",{callback_query_id:q.id});
-    const data=q.data||""; const chat=q.message.chat.id; const uid=q.from.id;
+    const q=update.callback_query; const data=q.data||""; if(data !== "forcejoin_verify") await tg(env,"answerCallbackQuery",{callback_query_id:q.id}); const chat=q.message.chat.id; const uid=q.from.id;
     if(data==="verify_join"){await completeJoin(env,q.from,chat);return;}
+    if(data === "forcejoin_verify") {
+      if (!q.message || !["group", "supergroup"].includes(q.message.chat.type)) { await tg(env, "answerCallbackQuery", { callback_query_id:q.id, text:"Is button ko group mein use karein.", show_alert:true }); return; }
+      const groupId = q.message.chat.id, settings = await groupSettings(env, groupId);
+      if (!settings.forceJoinChannel) { await tg(env, "answerCallbackQuery", { callback_query_id:q.id, text:"Force Join ab OFF hai." }); return; }
+      try {
+        const status = await tg(env, "getChatMember", { chat_id:settings.forceJoinChannel, user_id:uid });
+        if (["member", "administrator", "creator"].includes(status.status)) {
+          await tg(env, "answerCallbackQuery", { callback_query_id:q.id, text:"Join verify ho gaya! Ab group mein chat kar sakte hain." });
+          await send(env, groupId, `✅ <a href="tg://user?id=${uid}">${esc(q.from.first_name || "Member")}</a> ka channel join verify ho gaya. Ab aap chat kar sakte hain.`);
+        } else {
+          await tg(env, "answerCallbackQuery", { callback_query_id:q.id, text:"Aapne abhi channel join nahi kiya. Pehle join karein.", show_alert:true });
+        }
+      } catch (e) { await tg(env, "answerCallbackQuery", { callback_query_id:q.id, text:"Verify nahi ho saka. Admin se bot ko channel admin banwane ko kahein.", show_alert:true }); }
+      return;
+    }
     if(data === "glist") { await sendGroupsPanel(env, uid, chat); return; }
     if(data.startsWith("gsel:")) { const groupId=data.slice(5); await sendOneGroupPanel(env, uid, chat, groupId); return; }
     if(data.startsWith("gtoggle:")) {
@@ -663,7 +709,7 @@ async function handleUpdate(env, update) {
     } else await send(env,chat,`👋 Welcome back, ${esc(user.first_name)}!\n\nMain menu se apna option choose karein.`,menu()); return;
   }
   if(raw === "/help" || raw === "📖 Help" || raw === "Help") {
-    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points dekhein\n/redeem — Points redeem karein (500 points = ₹50)\n/refer — Referral link paayein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
+    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points dekhein\n/redeem — Points redeem karein (500 points = ₹50)\n/refer — Referral link paayein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername / off — Channel join gate\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
     return;
   }
   if(raw === "/support" || raw === "🆘 Support" || raw === "Support") { await send(env, chat, `🆘 <b>Game Support</b>\n\nApni problem batane ke liye support bot kholein: ${HELP_BOT}`, { inline_keyboard: [[{ text: "💬 Open Game Support", url: HELP_LINK }]] }); return; }
