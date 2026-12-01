@@ -25,7 +25,10 @@ const PRIVATE_COMMANDS = [
   { command: "points", description: "Apne points dekhein" },
   { command: "redeem", description: "Points redeem karein" },
   { command: "refer", description: "Referral link paayein" },
-  { command: "top", description: "Leaderboard dekhein" }
+  { command: "top", description: "Leaderboard dekhein" },
+  { command: "addpoints", description: "User ko points dein (admin)" },
+  { command: "removepoints", description: "User ke points hatayein (admin)" },
+  { command: "users", description: "Registered users dekhein (admin)" }
 ];
 const GROUP_COMMANDS = [
   { command: "help", description: "Group commands ki help" },
@@ -95,8 +98,14 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&
 const isAdmin = (env, id) => String(id) === String(env.ADMIN_ID || "");
 async function getJSON(kv, k, fallback = null) { const v = await kv.get(k); if (!v) return fallback; try { return JSON.parse(v); } catch { return fallback; } }
 async function putJSON(kv, k, v) { await kv.put(k, JSON.stringify(v)); }
+function professionalMessage(text) {
+  const body = String(text ?? "").trim();
+  // A consistent branded layout for every bot message, without changing buttons or message content.
+  if (body.startsWith("<b>✦ MS PRIYA BOT ✦</b>")) return body;
+  return `<b>✦ MS PRIYA BOT ✦</b>\n━━━━━━━━━━━━━━━━━━\n\n${body}\n\n<i>🤝 Rewards • Referrals • Community</i>`;
+}
 async function send(env, chat, text, markup) {
-  return tg(env, "sendMessage", { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
+  return tg(env, "sendMessage", { chat_id: chat, text: professionalMessage(text), parse_mode: "HTML", disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
 }
 function menu() { return { keyboard: [[{text:"👤 My Points"},{text:"🎁 Redeem"}],[{text:"👥 Refer & Earn"},{text:"🏆 Leaderboard"}],[{text:"💳 Add/Update UPI"}],[{text:"⚙️ Group Settings"},{text:"📢 Join Channel"}],[{text:"📖 Help"},{text:"🆘 Support"}]], resize_keyboard:true }; }
 async function joined(env, userId) {
@@ -218,7 +227,7 @@ async function createRedeemRequest(env, chatId, userId, points, method) {
     await send(env,chatId,`❌ Minimum 100 points chahiye aur aapke balance se zyada redeem nahi kar sakte. Balance: ${balance.toFixed(1)} points.`);
     return;
   }
-  if (method === "upi" && !u.upiId) {
+  if (method === "upi" && (!u.upiId || !u.upiVerified)) {
     await putJSON(env.KV_BINDING,key(`redeemflow:${userId}`),{step:"upi",pendingPoints:points,pendingMethod:"upi"});
     await send(env,chatId,"💳 Cash Withdrawal ke liye apna UPI ID bhejein. Example: name@upi");
     return;
@@ -809,6 +818,37 @@ async function handleUpdate(env, update) {
       const settings=await groupSettings(env, groupId); settings[field]=!settings[field]; await saveGroupSettings(env, groupId, settings);
       await sendOneGroupPanel(env, uid, chat, groupId); return;
     }
+    if(data.startsWith("upiapprove:") || data.startsWith("upireject:")) {
+      if (!isAdmin(env, uid)) return;
+      const [action, targetId] = data.split(":");
+      const request = await getJSON(env.KV_BINDING, key(`upireq:${targetId}`));
+      if (!request || request.status !== "PENDING_ADMIN") {
+        await send(env, chat, "⚠️ Ye UPI request ab pending nahi hai.");
+        return;
+      }
+      if (action === "upiapprove") {
+        const profile = await getJSON(env.KV_BINDING, key(`user:${targetId}`), { id: targetId, points: 0 });
+        profile.upiId = request.upiId;
+        profile.upiVerified = true;
+        profile.upiApprovedAt = Date.now();
+        await putJSON(env.KV_BINDING, key(`user:${targetId}`), profile);
+        request.status = "APPROVED";
+        request.reviewed = Date.now();
+        await putJSON(env.KV_BINDING, key(`upireq:${targetId}`), request);
+        await send(env, chat, `✅ <b>UPI Approved</b>\nUser ID: <code>${targetId}</code>\nUPI ID: <code>${esc(request.upiId)}</code>`);
+        await send(env, targetId, `✅ <b>Your UPI ID Has Been Approved</b>\n\nUPI ID: <code>${esc(request.upiId)}</code>\nAb aap Cash Withdrawal ke liye request kar sakte hain.`);
+        if (request.pendingPoints && request.pendingMethod === "upi") {
+          await createRedeemRequest(env, targetId, targetId, request.pendingPoints, "upi");
+        }
+      } else {
+        request.status = "REJECTED";
+        request.reviewed = Date.now();
+        await putJSON(env.KV_BINDING, key(`upireq:${targetId}`), request);
+        await send(env, chat, `❌ <b>UPI Request Rejected</b>\nUser ID: <code>${targetId}</code>\nUPI ID: <code>${esc(request.upiId)}</code>`);
+        await send(env, targetId, `❌ <b>UPI Verification Rejected</b>\n\nAapki UPI ID approve nahi hui. Sahi UPI ID ke saath dobara Add/Update UPI karein.`);
+      }
+      return;
+    }
     if(data.startsWith("approve:")||data.startsWith("reject:")){
       if(!isAdmin(env,uid)) return;
       const [action,code]=data.split(":"); const item=await getJSON(env.KV_BINDING,key(`redeem:${code}`));
@@ -849,7 +889,7 @@ async function handleUpdate(env, update) {
     return;
   }
   if(/^\/help(?:@\w+)?$/i.test(raw) || raw === "📖 Help" || raw === "Help") {
-    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points aur account dekhein\n/redeem — 100 points = ₹10; Redeem Code ya UPI Cash Withdrawal\n/refer — Referral link paayein aur doston ko share karein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n📢 <b>Access kaise milega?</b>\n1. /start dabayein.\n2. @FAN_GAMEXYT channel join karein.\n3. Verify Join dabayein.\n4. Join verify hone par welcome points aur main menu milega.\n5. Refer & Earn se referral link share kar sakte hain.\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername — Group members ke liye channel join compulsory karein\n/forcejoin off — Force Join band karein\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
+    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points aur account dekhein\n/redeem — 100 points = ₹10; Redeem Code ya UPI Cash Withdrawal\n/refer — Referral link paayein aur doston ko share karein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n👑 <b>Admin Commands</b>\n/addpoints USER_ID POINTS — User ko points dein\n/removepoints USER_ID POINTS — User ke points hatayein\n/users — Registered users aur points dekhein\n\n📢 <b>Access kaise milega?</b>\n1. /start dabayein.\n2. @FAN_GAMEXYT channel join karein.\n3. Verify Join dabayein.\n4. Join verify hone par welcome points aur main menu milega.\n5. Refer & Earn se referral link share kar sakte hain.\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername — Group members ke liye channel join compulsory karein\n/forcejoin off — Force Join band karein\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
     return;
   }
   if(raw === "/support" || raw === "🆘 Support" || raw === "Support") { await send(env, chat, `🆘 <b>Game Support</b>\n\nApni problem batane ke liye support bot kholein: ${HELP_BOT}`, { inline_keyboard: [[{ text: "💬 Open Game Support", url: HELP_LINK }]] }); return; }
@@ -861,15 +901,19 @@ async function handleUpdate(env, update) {
         await send(env,chat,"❌ UPI ID sahi format mein bhejein. Example: name@upi");
         return;
       }
-      const profile=await getJSON(env.KV_BINDING,key(`user:${user.id}`),{});
-      profile.upiId=upi;
-      await putJSON(env.KV_BINDING,key(`user:${user.id}`),profile);
+      const upiRequest = {
+        user_id: user.id,
+        upiId: upi,
+        status: "PENDING_ADMIN",
+        created: Date.now(),
+        pendingPoints: redeemFlow.pendingPoints || null,
+        pendingMethod: redeemFlow.pendingMethod || null
+      };
+      await putJSON(env.KV_BINDING,key(`upireq:${user.id}`),upiRequest);
       await env.KV_BINDING.delete(key(`redeemflow:${user.id}`));
-      await send(env,chat,`✅ UPI ID save ho gaya: <code>${esc(upi)}</code>`,menu());
-      if(redeemFlow.pendingPoints && redeemFlow.pendingMethod==="upi"){
-        await createRedeemRequest(env,chat,user.id,redeemFlow.pendingPoints,"upi");
-      } else {
-        await send(env,chat,"Cash withdrawal ke liye /redeem dabayein.",menu());
+      await send(env,chat,`🕒 <b>UPI Verification Request Submitted</b>\n\nUPI ID: <code>${esc(upi)}</code>\nStatus: <b>Pending Admin Approval</b>\n\nAdmin ke approve karne ke baad hi UPI ID active hogi.`,menu());
+      if (env.ADMIN_ID) {
+        await send(env,env.ADMIN_ID,`💳 <b>New UPI Approval Request</b>\n\nUser ID: <code>${user.id}</code>\nName: <b>${esc([user.first_name,user.last_name].filter(Boolean).join(" ") || "Telegram User")}</b>\nUPI ID: <code>${esc(upi)}</code>\n\nPlease verify and choose an action.`,{inline_keyboard:[[{text:"✅ Approve UPI",callback_data:`upiapprove:${user.id}`},{text:"❌ Reject UPI",callback_data:`upireject:${user.id}`}]]});
       }
       return;
     }
@@ -905,6 +949,42 @@ async function handleUpdate(env, update) {
     return;
   }
   if(!accessUser?.joined) { await completeJoin(env,user,chat); return; }
+  if (isAdmin(env, user.id) && raw.startsWith("/addpoints")) {
+    const a = raw.split(/\s+/), target = a[1], amount = Number(a[2]);
+    if (!target || !Number.isFinite(amount) || amount <= 0) { await send(env, chat, "⚙️ Usage: <code>/addpoints USER_ID POINTS</code>"); return; }
+    const profile = await getJSON(env.KV_BINDING, key(`user:${target}`));
+    if (!profile) { await send(env, chat, "❌ User record nahi mila. User ID check karein."); return; }
+    profile.points = Number(profile.points || 0) + amount;
+    await putJSON(env.KV_BINDING, key(`user:${target}`), profile);
+    await send(env, chat, `✅ <b>Points Successfully Added</b>\nUser ID: <code>${target}</code>\nAdded: <b>+${amount}</b>\nNew Balance: <b>${Number(profile.points).toFixed(1)}</b>`);
+    await send(env, target, `🎁 <b>Admin Bonus Received</b>\n\nAapke account mein <b>+${amount} points</b> add kiye gaye hain.\nCurrent Balance: <b>${Number(profile.points).toFixed(1)} points</b>`);
+    return;
+  }
+  if (isAdmin(env, user.id) && raw.startsWith("/removepoints")) {
+    const a = raw.split(/\s+/), target = a[1], amount = Number(a[2]);
+    if (!target || !Number.isFinite(amount) || amount <= 0) { await send(env, chat, "⚙️ Usage: <code>/removepoints USER_ID POINTS</code>"); return; }
+    const profile = await getJSON(env.KV_BINDING, key(`user:${target}`));
+    if (!profile) { await send(env, chat, "❌ User record nahi mila. User ID check karein."); return; }
+    const balance = Number(profile.points || 0);
+    if (amount > balance) { await send(env, chat, `⚠️ User ke paas sirf ${balance.toFixed(1)} points hain. Isse zyada remove nahi kar sakte.`); return; }
+    profile.points = Number((balance - amount).toFixed(2));
+    await putJSON(env.KV_BINDING, key(`user:${target}`), profile);
+    await send(env, chat, `✅ <b>Points Successfully Removed</b>\nUser ID: <code>${target}</code>\nRemoved: <b>${amount}</b>\nNew Balance: <b>${Number(profile.points).toFixed(1)}</b>`);
+    await send(env, target, `ℹ️ <b>Points Balance Updated</b>\n\nAapke account se <b>${amount} points</b> adjust kiye gaye hain.\nCurrent Balance: <b>${Number(profile.points).toFixed(1)} points</b>`);
+    return;
+  }
+  if (isAdmin(env, user.id) && raw === "/users") {
+    const listed = await env.KV_BINDING.list({ prefix: key("user:") });
+    const profiles = [];
+    for (const entry of listed.keys) {
+      const profile = await getJSON(env.KV_BINDING, entry.name);
+      if (profile) profiles.push(profile);
+    }
+    profiles.sort((a,b) => Number(b.created || 0) - Number(a.created || 0));
+    const rows = profiles.slice(0, 25).map((profile, i) => `${i + 1}. <b>${esc(profile.name || "Telegram User")}</b>\n   ID: <code>${profile.id}</code> | Points: <b>${Number(profile.points || 0).toFixed(1)}</b>`);
+    await send(env, chat, `👥 <b>USER DIRECTORY</b>\n\nTotal Registered Users: <b>${profiles.length}</b>\nShowing latest ${Math.min(25, profiles.length)} users\n\n${rows.join("\n\n") || "Abhi koi user registered nahi hai."}`);
+    return;
+  }
   if(raw==="👤 My Points"||raw==="/points"){await myPoints(env,chat,user.id);return;}
   if(raw==="👥 Refer & Earn"||raw==="/refer"){
     const me=await tg(env,"getMe",{}); const link=`https://t.me/${me.username}?start=ref_${user.id}`;
@@ -914,7 +994,6 @@ Naye user ko ${NEW_USER_POINTS} welcome points milenge.`,{inline_keyboard:[[{tex
   }
   if(raw==="🎁 Redeem"||raw==="/redeem"){await redeem(env,chat,user.id);return;}
   if(raw==="🏆 Leaderboard"||raw==="/top"){await leaderboard(env,chat);return;}
-  if(isAdmin(env,user.id)&&raw.startsWith("/addpoints ")){const a=raw.split(/\s+/);const target=a[1],amount=Number(a[2]);if(target&&Number.isFinite(amount)&&amount>0){const u=await getJSON(env.KV_BINDING,key(`user:${target}`));if(u){u.points=(u.points||0)+amount;await putJSON(env.KV_BINDING,key(`user:${target}`),u);await send(env,chat,"✅ Points added.");}else await send(env,chat,"User not found.");}else await send(env,chat,"Use: /addpoints USER_ID AMOUNT");return;}
   const u=await getJSON(env.KV_BINDING,key(`user:${user.id}`));
   if(!u.joined){await requireJoin(env,chat,user.id);return;}
   await send(env,chat,"Menu se option choose karein ya /help likhein.",menu());
