@@ -227,21 +227,17 @@ function parseDuration(value, fallback = 600) {
   return Math.max(60, Math.min(n * ({m:60,h:3600,d:86400,w:604800}[m[2]]), 366 * 86400));
 }
 async function sendGroupsPanel(env, userId, chatId) {
+  const listed = await env.KV_BINDING.list({ prefix: key("groupmeta:") });
   const rows = [];
-  let cursor;
-  do {
-    const listed = await env.KV_BINDING.list({ prefix: key("groupmeta:"), ...(cursor ? { cursor } : {}) });
-    for (const item of listed.keys || []) {
-      const meta = await getJSON(env.KV_BINDING, item.name, {});
-      const groupId = String(meta.id || item.name.slice(key("groupmeta:").length));
-      if (await isGroupAdmin(env, groupId, userId)) {
-        rows.push([{ text: `⚙️ ${String(meta.title || "Telegram Group").slice(0, 45)}`, callback_data: `gsel:${groupId}` }]);
-      }
+  for (const item of listed.keys) {
+    const meta = await getJSON(env.KV_BINDING, item.name, {});
+    const groupId = String(meta.id || item.name.slice(key("groupmeta:").length));
+    if (await isGroupAdmin(env, groupId, userId)) {
+      rows.push([{ text: `⚙️ ${String(meta.title || "Telegram Group").slice(0, 45)}`, callback_data: `gsel:${groupId}` }]);
     }
-    cursor = listed.list_complete ? undefined : listed.cursor;
-  } while (cursor);
+  }
   if (!rows.length) {
-    await send(env, chatId, "⚙️ <b>Group Settings</b>\n\nAbhi group list nahi mili ya Telegram aapko group admin nahi bata raha. Confirm karein: bot group mein Admin ho, aap khud group ke Admin hon, aur bot ko group mein /help bhejein. Phir 10 second baad /groups try karein. Agar phir bhi na chale, group ka screenshot bhejein.");
+    await send(env, chatId, "⚙️ <b>Group Settings</b>\n\nAbhi aapka koi group register nahi hua, ya aap us group ke admin nahi hain. Pehle bot ko group mein add karein, admin banayein aur group mein koi message/command bhejein. Phir /groups kholein.");
     return;
   }
   await send(env, chatId, "⚙️ <b>Group Settings Panel</b>\n\nJis group ki settings badalni hain, use select karein:", { inline_keyboard: rows });
@@ -281,6 +277,17 @@ async function handlePrivateGroupCommand(env, msg, raw) {
   await saveGroupSettings(env, groupId, settings);
   await send(env, chatId, "✅ Group settings update ho gayi. Ye change group mein bhi apply ho gaya.");
   return true;
+}
+
+function isAdvertisementMessage(msg, raw) {
+  const text = String(raw || msg.caption || "").toLowerCase();
+  const entities = [...(msg.entities || []), ...(msg.caption_entities || [])];
+  const hasLink = entities.some(e => e.type === "url" || e.type === "text_link") ||
+    /(https?:\/\/|www\.|t\.me\/|telegram\.me\/|bit\.ly\/|tinyurl\.com\/|discord\.gg\/|chat\.whatsapp\.com\/|wa\.me\/|tg:\/\/)/i.test(text);
+  const hasUsername = /(^|\s)@[a-z][a-z0-9_]{4,}(?=$|\s|[.,!?])/i.test(text);
+  const hasExplicitUserId = /\b(user\s*id|telegram\s*id|id)\s*[:#-]?\s*\d{6,}\b/i.test(text);
+  const promoWords = /\b(join (my|our|this) (channel|group)|subscribe|follow (me|us)|promotion|promote|advertis(e|ement|ing)|dm me|contact me|refer (and|&) earn|earn money|paid promotion|business inquiry|telegram channel|whatsapp group|instagram page|youtube channel|buy now|limited offer|free followers|free likes)\b/i.test(text);
+  return hasLink || hasUsername || hasExplicitUserId || promoWords;
 }
 
 async function handleGroupMessage(env, msg, raw) {
@@ -536,8 +543,45 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
     const nm=esc([msg.left_chat_member.first_name,msg.left_chat_member.last_name].filter(Boolean).join(" ")||"Member");
     await groupNotice(env,chatId,(settings.goodbyeText||"👋 {name} group se chale gaye.").replaceAll("{name}",nm));
   }
-  if (!senderIsAdmin && raw) {
-    const matched=(settings.filters||[]).find(w=>w && raw.toLowerCase().includes(w));
+  if (!senderIsAdmin && (raw || msg.caption) && isAdvertisementMessage(msg, raw)) {
+    const strikeKey = key(`adstrike:${chatId}:${user.id}`);
+    const strikes = Number(await env.KV_BINDING.get(strikeKey) || 0) + 1;
+    await env.KV_BINDING.put(strikeKey, String(strikes), { expirationTtl: 30 * 24 * 60 * 60 });
+
+    // Member's ad/link/username message is deleted immediately.
+    try {
+      await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+    } catch (e) {
+      console.error("Ad message deletion failed:", e.message);
+    }
+
+    // Exact warning requested; only this warning is scheduled for deletion after 2 minutes.
+    try {
+      const warning = await groupNotice(env, chatId, `Please Group Mein Ads Share Na Karein. ${Math.min(strikes, 3)}/3`);
+      if (warning?.message_id) {
+        const deleteKey = key(`addelete:${chatId}:${warning.message_id}`);
+        await putJSON(env.KV_BINDING, deleteKey, {
+          chatId,
+          messageId: warning.message_id,
+          deleteAt: Date.now() + 120000
+        });
+      }
+    } catch (e) {
+      console.error("Ad warning send failed:", e.message);
+    }
+
+    if (strikes >= 3) {
+      try {
+        await tg(env, "banChatMember", { chat_id: chatId, user_id: user.id });
+      } catch (e) {
+        await groupNotice(env, chatId, `⛔ 3/3 warnings ho gayi hain, lekin member ko ban nahi kar saka. Bot ko Ban Users permission dein. ${esc(e.message)}`);
+      }
+    }
+    return true;
+  }
+
+  if (!senderIsAdmin && (raw || msg.caption)) {
+    const matched=(settings.filters||[]).find(w=>w && String(raw || msg.caption).toLowerCase().includes(w));
     if (matched) { try { await tg(env,"deleteMessage",{chat_id:chatId,message_id:msg.message_id}); } catch {} return true; }
     // Optional link filter.
     const hasLinkEntity = [...(msg.entities || []), ...(msg.caption_entities || [])].some(e => e.type === "url" || e.type === "text_link");
@@ -573,23 +617,6 @@ async function leaderboard(env,chatId) {
   await send(env,chatId,"🏆 <b>Top Points Leaderboard</b>\n\n"+(lines.join("\n")||"Abhi leaderboard khaali hai."),menu());
 }
 async function handleUpdate(env, update) {
-  // Register a group as soon as this bot is added or its status changes.
-  // This makes /groups work even if the first ordinary group message was missed.
-  if (update.my_chat_member) {
-    const change = update.my_chat_member;
-    const chat = change.chat;
-    const status = change.new_chat_member?.status;
-    if (chat && (chat.type === "group" || chat.type === "supergroup") && status !== "left" && status !== "kicked") {
-      await putJSON(env.KV_BINDING, key(`groupmeta:${chat.id}`), {
-        id: chat.id,
-        title: chat.title || "Telegram Group",
-        type: chat.type,
-        botStatus: status,
-        seen: Date.now()
-      });
-    }
-    return;
-  }
   if(update.callback_query){
     const q=update.callback_query; await tg(env,"answerCallbackQuery",{callback_query_id:q.id});
     const data=q.data||""; const chat=q.message.chat.id; const uid=q.from.id;
@@ -678,5 +705,19 @@ export default {
       return new Response("OK");
     }
     return new Response("Not found",{status:404});
+  },
+  async scheduled(controller, env, ctx) {
+    const now = Date.now();
+    const pending = await env.KV_BINDING.list({ prefix: key("addelete:") });
+    for (const item of pending.keys) {
+      const job = await getJSON(env.KV_BINDING, item.name);
+      if (!job || Number(job.deleteAt) > now) continue;
+      try {
+        await tg(env, "deleteMessage", { chat_id: job.chatId, message_id: job.messageId });
+      } catch (e) {
+        console.error("Scheduled ad-message deletion failed:", e.message);
+      }
+      await env.KV_BINDING.delete(item.name);
+    }
   }
 };
