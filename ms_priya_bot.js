@@ -12,8 +12,8 @@ const P = "mspriya:v1:"; // isolated keys: does not overwrite old FAN GAMEX reco
 const REFERRER_POINTS = 10;
 const NEW_USER_POINTS = 10;
 const SECOND_LEVEL_POINTS = 0.1;
-const REDEEM_POINTS = 500;
-const REDEEM_RUPEES = 50;
+const REDEEM_MIN_POINTS = 100;
+const RUPEES_PER_100_POINTS = 10;
 const UPDATE_TTL = 86400;
 
 // Telegram slash-command menu shown when users tap the Menu button or type /.
@@ -33,7 +33,7 @@ const GROUP_COMMANDS = [
   { command: "admin", description: "Admins ko report bhejein (reply)" },
   { command: "reports", description: "Reports on/off (admin)" },
   { command: "warn", description: "Member ko warning dein (reply)" },
-  { command: "mute", description: "Member ko mute karein (reply)" },
+  { command: "mute", description: "Reply ya @username se minute/hour/day mute" },
   { command: "tmute", description: "Member ko time ke liye mute karein" },
   { command: "dmute", description: "Mute aur replied message delete" },
   { command: "smute", description: "Silent mute karein" },
@@ -42,7 +42,7 @@ const GROUP_COMMANDS = [
   { command: "tban", description: "Member ko time ke liye ban karein" },
   { command: "dban", description: "Ban aur replied message delete" },
   { command: "sban", description: "Silent ban karein" },
-  { command: "unban", description: "Member ka ban hatayein" },
+  { command: "unban", description: "Reply, @username ya User ID se unban" },
   { command: "kick", description: "Member ko group se kick karein" },
   { command: "dkick", description: "Kick aur replied message delete" },
   { command: "skick", description: "Silent kick karein" },
@@ -98,7 +98,7 @@ async function putJSON(kv, k, v) { await kv.put(k, JSON.stringify(v)); }
 async function send(env, chat, text, markup) {
   return tg(env, "sendMessage", { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
 }
-function menu() { return { keyboard: [[{text:"👤 My Points"},{text:"🎁 Redeem"}],[{text:"👥 Refer & Earn"},{text:"🏆 Leaderboard"}],[{text:"⚙️ Group Settings"},{text:"📢 Join Channel"}],[{text:"📖 Help"},{text:"🆘 Support"}]], resize_keyboard:true }; }
+function menu() { return { keyboard: [[{text:"👤 My Points"},{text:"🎁 Redeem"}],[{text:"👥 Refer & Earn"},{text:"🏆 Leaderboard"}],[{text:"💳 Add/Update UPI"}],[{text:"⚙️ Group Settings"},{text:"📢 Join Channel"}],[{text:"📖 Help"},{text:"🆘 Support"}]], resize_keyboard:true }; }
 async function joined(env, userId) {
   try { const m = await tg(env, "getChatMember", { chat_id: CHANNEL, user_id: userId }); return ["member","administrator","creator"].includes(m.status); }
   catch { return false; }
@@ -190,21 +190,57 @@ async function myPoints(env, chatId, userId) {
 👥 Successful Referrals: <b>${referrals}</b>
 📅 Joined: <b>${created}</b>
 
-🎁 Redeem: ${REDEEM_POINTS} points = ₹${REDEEM_RUPEES}`,menu());
+🎁 Redeem: 100 points = ₹10`,menu());
 }
 
 function makeCode() { const chars="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; let s="MSP-"; for(let i=0;i<10;i++) s+=chars[Math.floor(Math.random()*chars.length)]; return s; }
 async function redeem(env, chatId, userId) {
   if (!(await requireJoin(env,chatId,userId))) return;
   const u=await getJSON(env.KV_BINDING,key(`user:${userId}`),{points:0});
-  if (Number(u.points||0)<REDEEM_POINTS) { await send(env,chatId,`❌ Redeem ke liye ${REDEEM_POINTS} points chahiye.\nAapke paas: <b>${u.points||0}</b> points hain.`,menu()); return; }
-  const code=makeCode();
-  u.points=Number(u.points)-REDEEM_POINTS; await putJSON(env.KV_BINDING,key(`user:${userId}`),u);
-  const item={code,user_id:userId,rupees:REDEEM_RUPEES,points:REDEEM_POINTS,status:"PENDING_ADMIN",created:Date.now()};
-  await putJSON(env.KV_BINDING,key(`redeem:${code}`),item);
+  const points=Number(u.points||0);
+  if (points < REDEEM_MIN_POINTS) {
+    await send(env,chatId,`❌ Redeem ke liye minimum ${REDEEM_MIN_POINTS} points chahiye.\nAapke paas: <b>${points.toFixed(1)}</b> points hain.`,menu());
+    return;
+  }
+  await send(env,chatId,`🎁 <b>Redeem Options</b>\n\nAapke points: <b>${points.toFixed(1)}</b>\nRate: <b>100 points = ₹10</b>\n\nKaise points redeem karna chahte hain?`,{
+    inline_keyboard:[
+      [{text:"⭐ All Points Redeem",callback_data:"redeem_all"}],
+      [{text:"✍️ Custom Points",callback_data:"redeem_custom"}],
+      [{text:"💳 Add/Update UPI ID",callback_data:"upi_add"}]
+    ]
+  });
+}
+async function createRedeemRequest(env, chatId, userId, points, method) {
+  const u=await getJSON(env.KV_BINDING,key(`user:${userId}`),{points:0});
+  const balance=Number(u.points||0);
+  points=Number(points);
+  if (!Number.isFinite(points) || points < REDEEM_MIN_POINTS || points > balance) {
+    await send(env,chatId,`❌ Minimum 100 points chahiye aur aapke balance se zyada redeem nahi kar sakte. Balance: ${balance.toFixed(1)} points.`);
+    return;
+  }
+  if (method === "upi" && !u.upiId) {
+    await putJSON(env.KV_BINDING,key(`redeemflow:${userId}`),{step:"upi",pendingPoints:points,pendingMethod:"upi"});
+    await send(env,chatId,"💳 Cash Withdrawal ke liye apna UPI ID bhejein. Example: name@upi");
+    return;
+  }
+  const rupees=Number((points * RUPEES_PER_100_POINTS / 100).toFixed(2));
+  const code=method==="code"?makeCode():null;
+  const item={code,user_id:userId,rupees,points,status:"PENDING_ADMIN",method,upiId:method==="upi"?u.upiId:null,created:Date.now()};
+  u.points=Number((balance-points).toFixed(2));
+  await putJSON(env.KV_BINDING,key(`user:${userId}`),u);
+  const requestId=code || `CASH-${userId}-${Date.now()}`;
+  await putJSON(env.KV_BINDING,key(`redeem:${requestId}`),item);
   await env.KV_BINDING.put(key(`redeemuser:${userId}:${Date.now()}`),JSON.stringify(item));
-  await send(env,chatId,`🎁 <b>Redeem request created!</b>\n\nYour Code: <code>${code}</code>\nValue: <b>₹${REDEEM_RUPEES}</b>\nStatus: <b>Pending admin approval</b>\n\nAdmin approval ke baad hi code valid hoga.`,menu());
-  if(env.ADMIN_ID) await send(env,env.ADMIN_ID,`🧾 <b>New redeem request</b>\nUser: <code>${userId}</code>\nCode: <code>${code}</code>\nValue: ₹${REDEEM_RUPEES}`,{inline_keyboard:[[{text:"✅ Approve",callback_data:`approve:${code}`},{text:"❌ Reject",callback_data:`reject:${code}`}]]});
+  const userText=method==="code"
+    ? `🎁 <b>Redeem Code Request</b>\nPoints: ${points}\nValue: ₹${rupees}\nRequest Code: <code>${code}</code>\nStatus: Pending admin approval.`
+    : `💵 <b>Cash Withdrawal Request</b>\nPoints: ${points}\nAmount: ₹${rupees}\nUPI ID: <code>${esc(u.upiId)}</code>\nStatus: Pending admin approval. Payment approval ke baad admin UPI par bhejega.`;
+  await send(env,chatId,userText,menu());
+  if(env.ADMIN_ID) {
+    const adminText=method==="code"
+      ? `🧾 <b>New Redeem Code Request</b>\nUser: <code>${userId}</code>\nPoints: ${points}\nValue: ₹${rupees}\nCode: <code>${code}</code>`
+      : `💵 <b>New Cash Withdrawal Request</b>\nUser: <code>${userId}</code>\nPoints: ${points}\nAmount: ₹${rupees}\nUPI ID: <code>${esc(u.upiId)}</code>`;
+    await send(env,env.ADMIN_ID,adminText,{inline_keyboard:[[{text:"✅ Approve",callback_data:`approve:${requestId}`},{text:"❌ Reject",callback_data:`reject:${requestId}`}]]});
+  }
 }
 // Group moderation helpers (separate KV namespace; points/referral data stays untouched).
 async function groupSettings(env, chatId) {
@@ -229,15 +265,42 @@ async function resolveModerationTarget(env, chatId, msg, parts) {
   if (!value) return null;
   if (/^\d+$/.test(value)) return Number(value);
   if (value.startsWith("@")) {
-    try { const chat = await tg(env, "getChat", { chat_id: value }); return chat.id; } catch { return null; }
+    // Telegram Bot API cannot look up an arbitrary person's ID from @username.
+    // Resolve usernames previously observed in this group and saved in KV.
+    const username = value.slice(1).toLowerCase();
+    const savedId = await env.KV_BINDING.get(key(`groupuser:${chatId}:${username}`));
+    return savedId ? Number(savedId) : null;
   }
   return null;
 }
+async function rememberGroupMember(env, chatId, member) {
+  if (!member?.id) return;
+  // Save username-to-ID mappings for members whose group messages the bot receives.
+  if (member.username) {
+    await env.KV_BINDING.put(
+      key(`groupuser:${chatId}:${String(member.username).toLowerCase()}`),
+      String(member.id)
+    );
+  }
+}
 function parseDuration(value, fallback = 600) {
-  const m = String(value || "").toLowerCase().match(/^(\d+)(m|h|d|w)$/);
-  if (!m) return fallback;
-  const n = Number(m[1]);
-  return Math.max(60, Math.min(n * ({m:60,h:3600,d:86400,w:604800}[m[2]]), 366 * 86400));
+  const input = String(value || "").toLowerCase().replace(/\s+/g, "");
+  if (!input) return fallback;
+  // Accept 10m, 2h, 1d, and combined durations such as 1d2h30m.
+  const re = /(\d+)(w|d|h|m)/g;
+  let match, total = 0, consumed = "";
+  while ((match = re.exec(input)) !== null) {
+    total += Number(match[1]) * ({m:60,h:3600,d:86400,w:604800}[match[2]]);
+    consumed += match[0];
+  }
+  if (!total || consumed !== input) return fallback;
+  return Math.max(60, Math.min(total, 366 * 86400));
+}
+function formatDuration(seconds) {
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return [days ? `${days} din` : "", hours ? `${hours} ghante` : "", minutes ? `${minutes} minute` : ""].filter(Boolean).join(" ") || "1 minute";
 }
 async function sendGroupsPanel(env, userId, chatId) {
   const listed = await env.KV_BINDING.list({ prefix: key("groupmeta:") });
@@ -307,6 +370,9 @@ async function handleGroupMessage(env, msg, raw) {
   const chatId = msg.chat.id, user = msg.from;
   const settings = await groupSettings(env, chatId);
   await putJSON(env.KV_BINDING, key(`groupmeta:${chatId}`), { id: chatId, title: msg.chat.title || "Telegram Group", type: msg.chat.type, seen: Date.now() });
+  await rememberGroupMember(env, chatId, user);
+  if (msg.reply_to_message?.from) await rememberGroupMember(env, chatId, msg.reply_to_message.from);
+  for (const member of (msg.new_chat_members || [])) await rememberGroupMember(env, chatId, member);
   const senderIsAdmin = await isGroupAdmin(env, chatId, user.id);
 
   // Enforce Force Join before ordinary member commands too (/help, /rules, /notes, etc.).
@@ -354,13 +420,15 @@ async function handleGroupMessage(env, msg, raw) {
 🛡 <b>Admins</b>
 /warn (reply) — Warning; 3 warnings par 10-minute mute
 /resetwarns (reply) — Warnings reset
-/mute (reply) 10m — Mute
+/mute (reply) 10m, 2h, 1d — Mute (minute/hour/day)
+/mute @username 30m — Username se mute (pehle group mein dekha ho)
 /tmute (reply) 2h — Timed mute
 /dmute (reply) — Mute aur replied message delete
 /smute (reply) — Silent mute
 /unmute (reply) — Unmute
 /ban (reply), /tban (reply) 2d — Ban / temporary ban
-/dban, /sban, /unban — Ban tools
+/dban, /sban — Ban tools
+/unban (reply), /unban @username, /unban USER_ID — Unban
 /kick, /dkick, /skick — Kick tools
 /promote (reply), /demote (reply) — Admin role manage
 /del (reply), /purge (reply) 20 — Delete messages
@@ -535,7 +603,14 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
         catch (e) { await groupNotice(env, chatId, `❌ Lock action fail: ${esc(e.message)}`); }
         return true;
       }
-      if (!target) { await groupNotice(env, chatId, `Pehle member ke message par reply karein, phir ${command} use karein. /mute mein minutes bhi de sakte hain.`); return true; }
+      if (!target) {
+        const requested = parts[1] || "";
+        const isUsername = requested.startsWith("@");
+        await groupNotice(env, chatId, isUsername
+          ? `❌ ${esc(requested)} ka User ID abhi bot ke paas nahi hai. Ye member pehle is group mein message kare, phir ${command} ${esc(requested)} use karein; ya uske message par reply karein.`
+          : `Pehle member ke message par reply karein, ya ${command} @username / USER_ID use karein.`);
+        return true;
+      }
       if (String(target) === String(user.id) && command !== "/kickme") { await groupNotice(env, chatId, "Aap apne aap par ye action nahi kar sakte."); return true; }
       try {
         if (command === "/warn") {
@@ -549,7 +624,7 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
           await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages:false, can_send_audios:false, can_send_documents:false, can_send_photos:false, can_send_videos:false, can_send_video_notes:false, can_send_voice_notes:false, can_send_polls:false, can_send_other_messages:false, can_add_web_page_previews:false }, use_independent_chat_permissions:true, until_date:Math.floor(Date.now()/1000)+seconds });
           if (command === "/dmute" && msg.reply_to_message) await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.reply_to_message.message_id});
           if (command === "/smute") await tg(env, "deleteMessage", {chat_id:chatId,message_id:msg.message_id});
-          else if (command !== "/dmute") await groupNotice(env, chatId, `🔇 Member <code>${target}</code> ${Math.ceil(seconds/60)} minute ke liye mute hua.`);
+          else if (command !== "/dmute") await groupNotice(env, chatId, `🔇 Member <code>${target}</code> ${esc(formatDuration(seconds))} ke liye mute hua.`);
         } else if (command === "/unmute") {
           await tg(env, "restrictChatMember", { chat_id: chatId, user_id: target, permissions: { can_send_messages: true, can_send_audios: true, can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true, can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true }, use_independent_chat_permissions: true });
           await groupNotice(env, chatId, `🔊 Member <code>${target}</code> unmute ho gaya.`);
@@ -684,6 +759,32 @@ async function handleUpdate(env, update) {
   if(update.callback_query){
     const q=update.callback_query; const data=q.data||""; if(data !== "forcejoin_verify") await tg(env,"answerCallbackQuery",{callback_query_id:q.id}); const chat=q.message.chat.id; const uid=q.from.id;
     if(data==="verify_join"){await completeJoin(env,q.from,chat);return;}
+    if(data==="upi_add"){
+      await putJSON(env.KV_BINDING,key(`redeemflow:${uid}`),{step:"upi"});
+      await send(env,chat,"💳 Apna UPI ID bhejein. Example: name@upi\nAap baad mein bhi Add/Update UPI se ise badal sakte hain.");
+      return;
+    }
+    if(data==="redeem_all" || data==="redeem_custom"){
+      const u=await getJSON(env.KV_BINDING,key(`user:${uid}`),{points:0});
+      const balance=Number(u.points||0);
+      if(balance<REDEEM_MIN_POINTS){await send(env,chat,"❌ Minimum 100 points chahiye.");return;}
+      await putJSON(env.KV_BINDING,key(`redeemflow:${uid}`),{step:data==="redeem_all"?"method":"custom"});
+      if(data==="redeem_all"){
+        await send(env,chat,`⭐ Aap ${balance.toFixed(1)} points redeem kar rahe hain. Reward: ₹${(balance/10).toFixed(2)}\nAb reward ka type choose karein.`,{inline_keyboard:[[{text:"🎁 Redeem Code",callback_data:"method_code"},{text:"💵 Cash Withdrawal (UPI)",callback_data:"method_upi"}]]});
+      } else {
+        await send(env,chat,`✍️ Kitne points redeem karne hain? Minimum 100, maximum ${balance.toFixed(1)}. Sirf points ki sankhya bhejein.`);
+      }
+      return;
+    }
+    if(data==="method_code" || data==="method_upi"){
+      const flow=await getJSON(env.KV_BINDING,key(`redeemflow:${uid}`));
+      if(!flow || !["method","custom_method"].includes(flow.step)){await send(env,chat,"Redeem process dobara /redeem se shuru karein.");return;}
+      const u=await getJSON(env.KV_BINDING,key(`user:${uid}`),{points:0});
+      const points=flow.points ?? Number(u.points||0);
+      await env.KV_BINDING.delete(key(`redeemflow:${uid}`));
+      await createRedeemRequest(env,chat,uid,points,data==="method_code"?"code":"upi");
+      return;
+    }
     if(data === "forcejoin_verify") {
       if (!q.message || !["group", "supergroup"].includes(q.message.chat.type)) { await tg(env, "answerCallbackQuery", { callback_query_id:q.id, text:"Is button ko group mein use karein.", show_alert:true }); return; }
       const groupId = q.message.chat.id, settings = await groupSettings(env, groupId);
@@ -713,9 +814,9 @@ async function handleUpdate(env, update) {
       const [action,code]=data.split(":"); const item=await getJSON(env.KV_BINDING,key(`redeem:${code}`));
       if(!item||item.status!=="PENDING_ADMIN"){await send(env,chat,"Ye redeem request pending nahi hai.");return;}
       item.status=action==="approve"?"APPROVED":"REJECTED"; item.reviewed=Date.now(); await putJSON(env.KV_BINDING,key(`redeem:${code}`),item);
-      if(action==="reject"){const u=await getJSON(env.KV_BINDING,key(`user:${item.user_id}`));if(u){u.points=(u.points||0)+REDEEM_POINTS;await putJSON(env.KV_BINDING,key(`user:${item.user_id}`),u);}}
+      if(action==="reject"){const u=await getJSON(env.KV_BINDING,key(`user:${item.user_id}`));if(u){u.points=Number(u.points||0)+Number(item.points||0);await putJSON(env.KV_BINDING,key(`user:${item.user_id}`),u);}}
       await send(env,chat,`${action==="approve"?"✅ Approved":"❌ Rejected"}: <code>${code}</code>`);
-      await send(env,item.user_id,action==="approve"?`✅ Aapka redeem code <code>${code}</code> approve ho gaya. ₹${REDEEM_RUPEES} ka reward admin alag se provide karega.`:`❌ Redeem request reject hui. ${REDEEM_POINTS} points aapke account mein wapas add kar diye gaye.`); return;
+      await send(env,item.user_id,action==="approve"?(item.method==="upi"?`✅ Cash withdrawal request approve ho gayi. ₹${item.rupees} aapke UPI ID par admin manually bhejega.`:`✅ Aapka redeem code <code>${code}</code> approve ho gaya. Reward admin provide karega.`):`❌ Redeem request reject hui. ${item.points} points aapke account mein wapas add kar diye gaye.`); return;
     }
     return;
   }
@@ -748,10 +849,48 @@ async function handleUpdate(env, update) {
     return;
   }
   if(/^\/help(?:@\w+)?$/i.test(raw) || raw === "📖 Help" || raw === "Help") {
-    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points aur account dekhein\n/redeem — Points redeem karein (500 points = ₹50)\n/refer — Referral link paayein aur doston ko share karein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n📢 <b>Access kaise milega?</b>\n1. /start dabayein.\n2. @FAN_GAMEXYT channel join karein.\n3. Verify Join dabayein.\n4. Join verify hone par welcome points aur main menu milega.\n5. Refer & Earn se referral link share kar sakte hain.\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername — Group members ke liye channel join compulsory karein\n/forcejoin off — Force Join band karein\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
+    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points aur account dekhein\n/redeem — 100 points = ₹10; Redeem Code ya UPI Cash Withdrawal\n/refer — Referral link paayein aur doston ko share karein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n📢 <b>Access kaise milega?</b>\n1. /start dabayein.\n2. @FAN_GAMEXYT channel join karein.\n3. Verify Join dabayein.\n4. Join verify hone par welcome points aur main menu milega.\n5. Refer & Earn se referral link share kar sakte hain.\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername — Group members ke liye channel join compulsory karein\n/forcejoin off — Force Join band karein\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
     return;
   }
   if(raw === "/support" || raw === "🆘 Support" || raw === "Support") { await send(env, chat, `🆘 <b>Game Support</b>\n\nApni problem batane ke liye support bot kholein: ${HELP_BOT}`, { inline_keyboard: [[{ text: "💬 Open Game Support", url: HELP_LINK }]] }); return; }
+  const redeemFlow=await getJSON(env.KV_BINDING,key(`redeemflow:${user.id}`));
+  if(redeemFlow && raw && !raw.startsWith("/")){
+    if(redeemFlow.step==="upi"){
+      const upi=raw.trim();
+      if(!/^[A-Za-z0-9._-]{2,}@[A-Za-z]{2,}$/.test(upi)){
+        await send(env,chat,"❌ UPI ID sahi format mein bhejein. Example: name@upi");
+        return;
+      }
+      const profile=await getJSON(env.KV_BINDING,key(`user:${user.id}`),{});
+      profile.upiId=upi;
+      await putJSON(env.KV_BINDING,key(`user:${user.id}`),profile);
+      await env.KV_BINDING.delete(key(`redeemflow:${user.id}`));
+      await send(env,chat,`✅ UPI ID save ho gaya: <code>${esc(upi)}</code>`,menu());
+      if(redeemFlow.pendingPoints && redeemFlow.pendingMethod==="upi"){
+        await createRedeemRequest(env,chat,user.id,redeemFlow.pendingPoints,"upi");
+      } else {
+        await send(env,chat,"Cash withdrawal ke liye /redeem dabayein.",menu());
+      }
+      return;
+    }
+    if(redeemFlow.step==="custom"){
+      const points=Number(raw.trim());
+      const profile=await getJSON(env.KV_BINDING,key(`user:${user.id}`),{points:0});
+      const balance=Number(profile.points||0);
+      if(!Number.isFinite(points)||!Number.isInteger(points)||points<REDEEM_MIN_POINTS||points>balance){
+        await send(env,chat,`❌ 100 se lekar ${balance.toFixed(1)} tak valid points number bhejein. Decimal nahi chalega.`);
+        return;
+      }
+      await putJSON(env.KV_BINDING,key(`redeemflow:${user.id}`),{step:"custom_method",points});
+      await send(env,chat,`⭐ ${points} points = ₹${(points/10).toFixed(2)}\nAb reward ka type choose karein.`,{inline_keyboard:[[{text:"🎁 Redeem Code",callback_data:"method_code"},{text:"💵 Cash Withdrawal (UPI)",callback_data:"method_upi"}]]});
+      return;
+    }
+  }
+  if(raw==="💳 Add/Update UPI"){
+    await putJSON(env.KV_BINDING,key(`redeemflow:${user.id}`),{step:"upi"});
+    await send(env,chat,"💳 Apna UPI ID bhejein. Example: name@upi");
+    return;
+  }
   if(await handlePrivateGroupCommand(env, msg, raw)) return;
   if(raw==="📢 Join Channel") {
     if (await joined(env,user.id)) await send(env,chat,"✅ Aap FAN GAMEXYT channel join kar chuke hain. Main menu se My Points ya Refer & Earn choose karein.",menu());
