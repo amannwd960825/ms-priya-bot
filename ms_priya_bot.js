@@ -26,11 +26,13 @@ const PRIVATE_COMMANDS = [
   { command: "redeem", description: "Points redeem karein" },
   { command: "refer", description: "Referral link paayein" },
   { command: "top", description: "Leaderboard dekhein" },
-  { command: "addpoints", description: "User ko points dein (admin)" },
-  { command: "removepoints", description: "User ke points hatayein (admin)" },
-  { command: "users", description: "Registered users dekhein (admin)" },
-  { command: "adminhelp", description: "Admin commands aur withdrawal help (admin)" },
-  { command: "codestock", description: "Available redeem codes dekhein (admin)" }
+];
+const ADMIN_PRIVATE_COMMANDS = [
+  { command: "addpoints", description: "User ko points dein" },
+  { command: "removepoints", description: "User ke points hatayein" },
+  { command: "users", description: "Registered users dekhein" },
+  { command: "adminhelp", description: "Admin commands aur help" },
+  { command: "codestock", description: "Available redeem codes dekhein" }
 ];
 const GROUP_COMMANDS = [
   { command: "help", description: "Group commands ki help" },
@@ -83,6 +85,10 @@ const GROUP_COMMANDS = [
 ];
 async function registerCommandMenus(env) {
   await tg(env, "setMyCommands", { commands: PRIVATE_COMMANDS, scope: { type: "all_private_chats" } });
+  // Admin-only commands are scoped to the admin private chat, never shown to ordinary users.
+  if (env.ADMIN_ID && /^\d+$/.test(String(env.ADMIN_ID))) {
+    await tg(env, "setMyCommands", { commands: [...PRIVATE_COMMANDS, ...ADMIN_PRIVATE_COMMANDS], scope: { type: "chat", chat_id: Number(env.ADMIN_ID) } });
+  }
   await tg(env, "setMyCommands", { commands: GROUP_COMMANDS, scope: { type: "all_group_chats" } });
   await tg(env, "setChatMenuButton", { menu_button: { type: "commands" } });
 }
@@ -1016,7 +1022,8 @@ async function handleUpdate(env, update) {
     return;
   }
   if(/^\/help(?:@\w+)?$/i.test(raw) || raw === "📖 Help" || raw === "Help") {
-    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points aur account dekhein\n/redeem — 100 points = ₹10; filhaal sirf Redeem Code available hai\n/refer — Referral link paayein aur doston ko share karein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n👑 <b>Admin Commands</b>\n/addpoints USER_ID POINTS — User ko points dein\n/removepoints USER_ID POINTS — User ke points hatayein\n/users — Registered users aur points dekhein\n\n📢 <b>Access kaise milega?</b>\n1. /start dabayein.\n2. @FAN_GAMEXYT channel join karein.\n3. Verify Join dabayein.\n4. Join verify hone par welcome points aur main menu milega.\n5. Refer & Earn se referral link share kar sakte hain.\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername — Group members ke liye channel join compulsory karein\n/forcejoin off — Force Join band karein\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
+    const adminHelpSection = isAdmin(env, user.id) ? `\n\n👑 <b>Admin Commands</b>\n/addpoints USER_ID POINTS — User ko points dein\n/removepoints USER_ID POINTS — User ke points hatayein\n/users — Registered users aur points dekhein\n/adminhelp — Admin help dekhein\n/codestock — Available redeem codes dekhein` : "";
+    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points aur account dekhein\n/redeem — 100 points = ₹10; filhaal sirf Redeem Code available hai\n/refer — Referral link paayein aur doston ko share karein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein${adminHelpSection}\n\n📢 <b>Access kaise milega?</b>\n1. /start dabayein.\n2. @FAN_GAMEXYT channel join karein.\n3. Verify Join dabayein.\n4. Join verify hone par welcome points aur main menu milega.\n5. Refer & Earn se referral link share kar sakte hain.\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername — Group members ke liye channel join compulsory karein\n/forcejoin off — Force Join band karein\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
     return;
   }
   if(raw === "/support" || raw === "🆘 Support" || raw === "Support") { await send(env, chat, `🆘 <b>Game Support</b>\n\nApni problem batane ke liye support bot kholein: ${HELP_BOT}`, { inline_keyboard: [[{ text: "💬 Open Game Support", url: HELP_LINK }]] }); return; }
