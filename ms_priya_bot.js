@@ -19,7 +19,9 @@ const UPDATE_TTL = 86400;
 // Telegram slash-command menu shown when users tap the Menu button or type /.
 const PRIVATE_COMMANDS = [
   { command: "start", description: "Bot start karein" },
-  { command: "help", description: "Help aur support" },
+  { command: "help", description: "Bot ke commands aur help" },
+  { command: "groups", description: "Group settings panel (admin)" },
+  { command: "support", description: "Owner support bot kholein" },
   { command: "points", description: "Apne points dekhein" },
   { command: "redeem", description: "Points redeem karein" },
   { command: "refer", description: "Referral link paayein" },
@@ -95,7 +97,7 @@ async function putJSON(kv, k, v) { await kv.put(k, JSON.stringify(v)); }
 async function send(env, chat, text, markup) {
   return tg(env, "sendMessage", { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
 }
-function menu() { return { keyboard: [[{text:"👤 My Points"},{text:"🎁 Redeem"}],[{text:"👥 Refer & Earn"},{text:"🏆 Leaderboard"}],[{text:"📢 Join Channel"},{text:"🆘 Help & Support"}]], resize_keyboard:true }; }
+function menu() { return { keyboard: [[{text:"👤 My Points"},{text:"🎁 Redeem"}],[{text:"👥 Refer & Earn"},{text:"🏆 Leaderboard"}],[{text:"⚙️ Group Settings"},{text:"📢 Join Channel"}],[{text:"📖 Help"},{text:"🆘 Support"}]], resize_keyboard:true }; }
 async function joined(env, userId) {
   try { const m = await tg(env, "getChatMember", { chat_id: CHANNEL, user_id: userId }); return ["member","administrator","creator"].includes(m.status); }
   catch { return false; }
@@ -224,9 +226,63 @@ function parseDuration(value, fallback = 600) {
   const n = Number(m[1]);
   return Math.max(60, Math.min(n * ({m:60,h:3600,d:86400,w:604800}[m[2]]), 366 * 86400));
 }
+async function sendGroupsPanel(env, userId, chatId) {
+  const listed = await env.KV_BINDING.list({ prefix: key("groupmeta:") });
+  const rows = [];
+  for (const item of listed.keys) {
+    const meta = await getJSON(env.KV_BINDING, item.name, {});
+    const groupId = String(meta.id || item.name.slice(key("groupmeta:").length));
+    if (await isGroupAdmin(env, groupId, userId)) {
+      rows.push([{ text: `⚙️ ${String(meta.title || "Telegram Group").slice(0, 45)}`, callback_data: `gsel:${groupId}` }]);
+    }
+  }
+  if (!rows.length) {
+    await send(env, chatId, "⚙️ <b>Group Settings</b>\n\nAbhi aapka koi group register nahi hua, ya aap us group ke admin nahi hain. Pehle bot ko group mein add karein, admin banayein aur group mein koi message/command bhejein. Phir /groups kholein.");
+    return;
+  }
+  await send(env, chatId, "⚙️ <b>Group Settings Panel</b>\n\nJis group ki settings badalni hain, use select karein:", { inline_keyboard: rows });
+}
+async function sendOneGroupPanel(env, userId, chatId, groupId) {
+  if (!(await isGroupAdmin(env, groupId, userId))) { await send(env, chatId, "⛔ Sirf us group ke admin settings badal sakte hain."); return; }
+  const settings = await groupSettings(env, groupId);
+  const meta = await getJSON(env.KV_BINDING, key(`groupmeta:${groupId}`), {});
+  const yes = v => v ? "🟢 ON" : "🔴 OFF";
+  await send(env, chatId, `⚙️ <b>${esc(meta.title || "Group Settings")}</b>\n<code>${groupId}</code>\n\nAnti-Spam: <b>${yes(settings.antispam)}</b>\nLink Filter: <b>${yes(settings.linkFilter)}</b>\nWelcome: <b>${yes(settings.welcome)}</b>\nGoodbye: <b>${yes(settings.goodbye)}</b>\nReports: <b>${yes(settings.reports)}</b>\nWord Filters: <b>${(settings.filters || []).length}</b>\n\nNeeche buttons se ON/OFF karein. Word filter aur text set karne ke commands bhi neeche hain.`, {
+    inline_keyboard: [
+      [{ text: `Anti-Spam ${yes(settings.antispam)}`, callback_data: `gtoggle:${groupId}:antispam` }],
+      [{ text: `Link Filter ${yes(settings.linkFilter)}`, callback_data: `gtoggle:${groupId}:linkFilter` }],
+      [{ text: `Welcome ${yes(settings.welcome)}`, callback_data: `gtoggle:${groupId}:welcome` }, { text: `Goodbye ${yes(settings.goodbye)}`, callback_data: `gtoggle:${groupId}:goodbye` }],
+      [{ text: `Reports ${yes(settings.reports)}`, callback_data: `gtoggle:${groupId}:reports` }],
+      [{ text: "🔄 Refresh", callback_data: `gsel:${groupId}` }, { text: "⬅️ My Groups", callback_data: "glist" }]
+    ]
+  });
+  await send(env, chatId, `📝 <b>Private chat se group settings commands</b>\n<code>/gfilter ${groupId} WORD</code> — Word filter add\n<code>/gunfilter ${groupId} WORD</code> — Word filter remove\n<code>/gsetwelcome ${groupId} TEXT</code> — Welcome text set\n<code>/gsetgoodbye ${groupId} TEXT</code> — Goodbye text set\n<code>/gsetrules ${groupId} TEXT</code> — Rules set`);
+}
+async function handlePrivateGroupCommand(env, msg, raw) {
+  const userId = msg.from.id, chatId = msg.chat.id;
+  if (raw === "/groups" || raw === "⚙️ Group Settings") { await sendGroupsPanel(env, userId, chatId); return true; }
+  const m = raw.match(/^\/(gfilter|gunfilter|gsetwelcome|gsetgoodbye|gsetrules)\s+(-?\d+)\s+([\s\S]+)$/i);
+  if (!m) return false;
+  const [, cmd, groupId, value] = m;
+  if (!(await isGroupAdmin(env, groupId, userId))) { await send(env, chatId, "⛔ Is group ke admin hi settings badal sakte hain."); return true; }
+  const settings = await groupSettings(env, groupId);
+  if (cmd === "gfilter" || cmd === "gunfilter") {
+    const word = value.trim().toLowerCase();
+    settings.filters = Array.isArray(settings.filters) ? settings.filters : [];
+    settings.filters = cmd === "gfilter" ? [...new Set([...settings.filters, word])] : settings.filters.filter(x => x !== word);
+  } else {
+    const field = cmd === "gsetwelcome" ? "welcomeText" : cmd === "gsetgoodbye" ? "goodbyeText" : "rules";
+    settings[field] = value.slice(0, 1500);
+  }
+  await saveGroupSettings(env, groupId, settings);
+  await send(env, chatId, "✅ Group settings update ho gayi. Ye change group mein bhi apply ho gaya.");
+  return true;
+}
+
 async function handleGroupMessage(env, msg, raw) {
   const chatId = msg.chat.id, user = msg.from;
   const settings = await groupSettings(env, chatId);
+  await putJSON(env.KV_BINDING, key(`groupmeta:${chatId}`), { id: chatId, title: msg.chat.title || "Telegram Group", type: msg.chat.type, seen: Date.now() });
   const senderIsAdmin = await isGroupAdmin(env, chatId, user.id);
 
   if (raw === "/help" || raw.startsWith("/help@")) {
@@ -458,8 +514,17 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
   // Welcome new group members.
   if (msg.new_chat_members?.length && settings.welcome) {
     for (const member of msg.new_chat_members) {
-      const name = esc([member.first_name, member.last_name].filter(Boolean).join(" ") || "friend");
-      await groupNotice(env, chatId, settings.welcomeText.replaceAll("{name}", name));
+      const fullName = [member.first_name, member.last_name].filter(Boolean).join(" ") || "friend";
+      const safeName = esc(fullName);
+      const firstName = esc(member.first_name || fullName);
+      const userName = member.username ? "@" + esc(member.username) : "Username nahi hai";
+      const mention = `<a href="tg://user?id=${member.id}">${safeName}</a>`;
+      const welcomeText = (settings.welcomeText || "🎉 Welcome {first}! ❤️")
+        .replaceAll("{name}", safeName)
+        .replaceAll("{first}", firstName)
+        .replaceAll("{username}", userName)
+        .replaceAll("{mention}", mention);
+      await groupNotice(env, chatId, welcomeText);
     }
   }
 
@@ -508,6 +573,15 @@ async function handleUpdate(env, update) {
     const q=update.callback_query; await tg(env,"answerCallbackQuery",{callback_query_id:q.id});
     const data=q.data||""; const chat=q.message.chat.id; const uid=q.from.id;
     if(data==="verify_join"){await completeJoin(env,q.from,chat);return;}
+    if(data === "glist") { await sendGroupsPanel(env, uid, chat); return; }
+    if(data.startsWith("gsel:")) { const groupId=data.slice(5); await sendOneGroupPanel(env, uid, chat, groupId); return; }
+    if(data.startsWith("gtoggle:")) {
+      const bits=data.split(":"); const groupId=bits[1], field=bits[2];
+      if (!["antispam","linkFilter","welcome","goodbye","reports"].includes(field)) return;
+      if (!(await isGroupAdmin(env, groupId, uid))) { await send(env, chat, "⛔ Sirf group admin settings badal sakta hai."); return; }
+      const settings=await groupSettings(env, groupId); settings[field]=!settings[field]; await saveGroupSettings(env, groupId, settings);
+      await sendOneGroupPanel(env, uid, chat, groupId); return;
+    }
     if(data.startsWith("approve:")||data.startsWith("reject:")){
       if(!isAdmin(env,uid)) return;
       const [action,code]=data.split(":"); const item=await getJSON(env.KV_BINDING,key(`redeem:${code}`));
@@ -540,7 +614,12 @@ async function handleUpdate(env, update) {
       });
     } else await send(env,chat,`👋 Welcome back, ${esc(user.first_name)}!\n\nMain menu se apna option choose karein.`,menu()); return;
   }
-  if(raw==="/help"||raw==="🆘 Help & Support"||raw==="Help") {await send(env,chat,`🆘 <b>Help & Support</b>\n\nPoints, referral ya redeem mein problem hai? Hamare support bot par message karein: ${HELP_BOT}`,{inline_keyboard:[[{text:"💬 Open Help Bot",url:HELP_LINK}]]});return;}
+  if(raw === "/help" || raw === "📖 Help" || raw === "Help") {
+    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points dekhein\n/redeem — Points redeem karein (500 points = ₹50)\n/refer — Referral link paayein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
+    return;
+  }
+  if(raw === "/support" || raw === "🆘 Support" || raw === "Support") { await send(env, chat, `🆘 <b>Game Support</b>\n\nApni problem batane ke liye support bot kholein: ${HELP_BOT}`, { inline_keyboard: [[{ text: "💬 Open Game Support", url: HELP_LINK }]] }); return; }
+  if(await handlePrivateGroupCommand(env, msg, raw)) return;
   if(raw==="📢 Join Channel"){await requireJoin(env,chat,user.id);return;}
   const accessUser=await getJSON(env.KV_BINDING,key(`user:${user.id}`));
   if(!accessUser?.joined){await requireJoin(env,chat,user.id);return;}
