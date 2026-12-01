@@ -594,8 +594,18 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
   }
 
   if (msg.left_chat_member && settings.goodbye) {
-    const nm=esc([msg.left_chat_member.first_name,msg.left_chat_member.last_name].filter(Boolean).join(" ")||"Member");
-    await groupNotice(env,chatId,(settings.goodbyeText||"👋 {name} group se chale gaye.").replaceAll("{name}",nm));
+    const member = msg.left_chat_member;
+    const fullName = [member.first_name, member.last_name].filter(Boolean).join(" ") || "Member";
+    const safeName = esc(fullName);
+    const firstName = esc(member.first_name || fullName);
+    const userName = member.username ? "@" + esc(member.username) : "Username nahi hai";
+    const mention = `<a href="tg://user?id=${member.id}">${safeName}</a>`;
+    const goodbyeText = (settings.goodbyeText || "👋 {first} group se chale gaye.")
+      .replaceAll("{name}", safeName)
+      .replaceAll("{first}", firstName)
+      .replaceAll("{username}", userName)
+      .replaceAll("{mention}", mention);
+    await groupNotice(env, chatId, goodbyeText);
   }
   if (!senderIsAdmin && (raw || msg.caption) && isAdvertisementMessage(msg, raw)) {
     const strikeKey = key(`adstrike:${chatId}:${user.id}`);
