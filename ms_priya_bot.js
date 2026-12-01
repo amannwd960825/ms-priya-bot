@@ -55,6 +55,7 @@ const GROUP_COMMANDS = [
   { command: "setgoodbye", description: "Goodbye message set karein" },
   { command: "rules", description: "Group rules dekhein" },
   { command: "setrules", description: "Group rules set karein" },
+  { command: "forcejoin", description: "Channel join gate ON/OFF (admin)" },
   { command: "save", description: "Note save karein" },
   { command: "get", description: "Saved note dekhein" },
   { command: "notes", description: "Saved notes list" },
@@ -134,7 +135,7 @@ async function completeJoin(env, user, chatId) {
   }
   if (!u.joined) {
     u.joined = true; await putJSON(env.KV_BINDING,key(`user:${user.id}`),u);
-    await creditOnce(env,user.id,NEW_USER_POINTS,"welcome",String(user.id));
+    const welcomeCredited = await creditOnce(env,user.id,NEW_USER_POINTS,"welcome",String(user.id));
     // Reload after credit so referral metadata cannot overwrite the newly credited balance.
     const refreshedUser = await getJSON(env.KV_BINDING,key(`user:${user.id}`));
     if (refreshedUser) Object.assign(u,refreshedUser);
@@ -142,14 +143,18 @@ async function completeJoin(env, user, chatId) {
     if (ref && String(ref) !== String(user.id)) {
       const referrer = await getJSON(env.KV_BINDING,key(`user:${ref}`));
       if (referrer) {
+        const parentId = referrer.referrerId;
         const ok = await creditOnce(env,ref,REFERRER_POINTS,"referral",String(user.id));
         if (ok) {
-          referrer.referrals = Number(referrer.referrals || 0) + 1;
-          await putJSON(env.KV_BINDING,key(`user:${ref}`),referrer);
+          // Reload after creditOnce so updating referral count does not overwrite the new points balance.
+          const latestReferrer = await getJSON(env.KV_BINDING,key(`user:${ref}`));
+          if (latestReferrer) {
+            latestReferrer.referrals = Number(latestReferrer.referrals || 0) + 1;
+            await putJSON(env.KV_BINDING,key(`user:${ref}`),latestReferrer);
+          }
           await send(env,ref,`🎉 Aapke referral ne channel join kar liya! Aapko <b>+${REFERRER_POINTS} points</b> mile.`);
         }
         // Second level: when your invited friend invites someone else, you get 0.1 point.
-        const parentId = referrer.referrerId;
         if (parentId && String(parentId) !== String(user.id) && String(parentId) !== String(ref)) {
           const parentOk = await creditOnce(env,parentId,SECOND_LEVEL_POINTS,"level2",String(user.id));
           if (parentOk) await send(env,parentId,`✨ Aapke referral ke referral ne join kiya! Aapko <b>+${SECOND_LEVEL_POINTS} point</b> mila.`);
@@ -159,8 +164,16 @@ async function completeJoin(env, user, chatId) {
       }
       await env.KV_BINDING.delete(key(`pendingref:${user.id}`));
     }
-    await send(env,chatId,`🎉 <b>Join verified!</b> Aapko ${NEW_USER_POINTS} welcome points mil gaye.`,menu());
-  } else await send(env,chatId,"✅ Aapka channel pehle se verify hai.",menu());
+    const finalUser = await getJSON(env.KV_BINDING,key(`user:${user.id}`),{points:0});
+    let shareMarkup;
+    try {
+      const me = await tg(env,"getMe",{});
+      const referralLink = `https://t.me/${me.username}?start=ref_${user.id}`;
+      shareMarkup = { inline_keyboard: [[{ text:"📤 Share Referral Link", url:`https://t.me/share/url?url=${encodeURIComponent(referralLink)}&text=${encodeURIComponent("MS PRIYA BOT join karein aur points earn karein!")}` }]] };
+    } catch (e) { console.error("Referral share link setup failed:",e.message); }
+    await send(env,chatId,`🎉 <b>Channel Join Verified!</b>\n\n${welcomeCredited ? `🎁 Welcome Bonus: +${NEW_USER_POINTS} points\n` : "✅ Aapka account pehle se registered hai.\n"}⭐ <b>Total Points: ${Number(finalUser.points||0).toFixed(1)}</b>\n\n👥 Refer & Earn se apna referral link doston ko share karein.`,shareMarkup);
+    await send(env,chatId,"👇 Main menu se My Points, Redeem ya Refer & Earn choose karein.",menu());
+  } else await send(env,chatId,"✅ Aapka channel pehle se verify hai. Main menu se option choose karein.",menu());
 }
 async function myPoints(env, chatId, userId) {
   const u=await getJSON(env.KV_BINDING,key(`user:${userId}`),{id:userId,points:0});
@@ -296,6 +309,35 @@ async function handleGroupMessage(env, msg, raw) {
   await putJSON(env.KV_BINDING, key(`groupmeta:${chatId}`), { id: chatId, title: msg.chat.title || "Telegram Group", type: msg.chat.type, seen: Date.now() });
   const senderIsAdmin = await isGroupAdmin(env, chatId, user.id);
 
+  // Enforce Force Join before ordinary member commands too (/help, /rules, /notes, etc.).
+  // Group admins remain exempt so they can manage the setting.
+  if (settings.forceJoinChannel && !senderIsAdmin && (raw || msg.caption) && !msg.new_chat_members?.length) {
+    let memberStatus = null;
+    try {
+      memberStatus = await tg(env, "getChatMember", { chat_id: settings.forceJoinChannel, user_id: user.id });
+    } catch (e) {
+      console.error("Force-join membership check failed:", e.message);
+      await groupNotice(env, chatId, "⚠️ Channel join check abhi nahi ho pa raha. Admin se bot/channel settings check karwayein.");
+      return true;
+    }
+    if (!["member", "administrator", "creator"].includes(memberStatus.status)) {
+      try { await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id }); }
+      catch (e) { console.error("Force-join message delete failed:", e.message); }
+      const reminderKey = key(`forcejoinremind:${chatId}:${user.id}`);
+      const lastReminder = Number(await env.KV_BINDING.get(reminderKey) || 0);
+      if (Date.now() - lastReminder > 30000) {
+        await env.KV_BINDING.put(reminderKey, String(Date.now()), { expirationTtl: 60 });
+        await send(env, chatId, `🔒 <a href="tg://user?id=${user.id}">${esc(user.first_name || "Member")}</a>, group mein chat karne ke liye pehle hamara channel join karein: <b>${esc(settings.forceJoinChannel)}</b>\\n\\nJoin karne ke baad Verify Join dabayein.`, {
+          inline_keyboard: [
+            [{ text: "📢 Join Channel", url: `https://t.me/${settings.forceJoinChannel.replace(/^@/, "")}` }],
+            [{ text: "✅ Verify Join", callback_data: "forcejoin_verify" }]
+          ]
+        });
+      }
+      return true;
+    }
+  }
+
   if (raw === "/help" || raw.startsWith("/help@")) {
     await groupNotice(env, chatId, `🤖 <b>MS PRIYA BOT – Group Help</b>
 
@@ -333,7 +375,7 @@ async function handleGroupMessage(env, msg, raw) {
 /welcome on|off, /setwelcome TEXT
 /goodbye on|off, /setgoodbye TEXT
 /reports on|off, /setrules TEXT
-/forcejoin @ChannelUsername — chat ke liye channel join zaroori
+/forcejoin @ChannelUsername — members ke liye channel join compulsory
 /forcejoin off — Force Join band
 /save NAME TEXT, /get NAME, /clear NAME`);
     return true;
@@ -534,26 +576,6 @@ ${esc(note.text)}`:"Note nahi mila."); return true;
     }
   }
 
-  // Optional per-group force-join gate. Non-members' messages are removed until they join the configured channel.
-  if (settings.forceJoinChannel && !senderIsAdmin && (raw || msg.caption) && !msg.new_chat_members?.length) {
-    let memberStatus = null;
-    try { memberStatus = await tg(env, "getChatMember", { chat_id: settings.forceJoinChannel, user_id: user.id }); } catch (e) {
-      console.error("Force-join membership check failed:", e.message);
-      await groupNotice(env, chatId, "⚠️ Channel join check abhi nahi ho pa raha. Admin se bot/channel settings check karwayein.");
-      return true;
-    }
-    if (!["member", "administrator", "creator"].includes(memberStatus.status)) {
-      try { await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id }); } catch (e) { console.error("Force-join message delete failed:", e.message); }
-      const reminderKey = key(`forcejoinremind:${chatId}:${user.id}`);
-      const lastReminder = Number(await env.KV_BINDING.get(reminderKey) || 0);
-      if (Date.now() - lastReminder > 30000) {
-        await env.KV_BINDING.put(reminderKey, String(Date.now()), { expirationTtl: 60 });
-        await send(env, chatId, `🔒 <a href="tg://user?id=${user.id}">${esc(user.first_name || "Member")}</a>, group mein chat karne ke liye pehle hamara channel join karein: <b>${esc(settings.forceJoinChannel)}</b>\n\nJoin karne ke baad Verify Join dabayein.`, { inline_keyboard: [[{ text: "📢 Join Channel", url: `https://t.me/${settings.forceJoinChannel.replace(/^@/, "")}` }], [{ text: "✅ Verify Join", callback_data: "forcejoin_verify" }]] });
-      }
-      return true;
-    }
-  }
-
   // Welcome new group members.
   if (msg.new_chat_members?.length && settings.welcome) {
     for (const member of msg.new_chat_members) {
@@ -695,28 +717,45 @@ async function handleUpdate(env, update) {
     return; // Group messages are not processed as private points-menu commands.
   }
   await ensureUser(env,user);
-  if(raw.startsWith("/start")){
+  if(/^\/start(?:@\w+)?(?:\s|$)/i.test(raw)){
     const parts=raw.split(/\s+/); const payload=parts[1]||"";
     if(payload.startsWith("ref_")){const ref=payload.slice(4);if(ref&&ref!==String(user.id)&&!(await env.KV_BINDING.get(key(`refused:${user.id}`)))) await env.KV_BINDING.put(key(`pendingref:${user.id}`),ref);}
     const u=await getJSON(env.KV_BINDING,key(`user:${user.id}`));
-    if(!u.joined){
+    // Always check Telegram membership on /start; KV's old joined flag alone is not proof.
+    const isCurrentlyMember = await joined(env, user.id);
+    if(!isCurrentlyMember){
       await send(env,chat,`👋 <b>Welcome to ${BOT_NAME}!</b>\n\n🔐 Bot ke Points, Account aur Referral Menu ko unlock karne ke liye pehle hamara official channel join karein.\n\n1️⃣ Join FAN GAMEXYT par tap karein.\n2️⃣ Channel join karne ke baad Verify Join dabayein.\n\n✅ Join verify hone ke baad hi main menu khulega.`,{
         inline_keyboard:[
           [{text:"📢 Join FAN GAMEXYT",url:CHANNEL_LINK}],
           [{text:"✅ Verify Join",callback_data:"verify_join"}]
         ]
       });
-    } else await send(env,chat,`👋 Welcome back, ${esc(user.first_name)}!\n\nMain menu se apna option choose karein.`,menu()); return;
+    } else if(!u?.joined) {
+      await completeJoin(env,user,chat);
+    } else {
+      await send(env,chat,`👋 Welcome back, ${esc(user.first_name)}!\n\nMain menu se My Points ya Refer & Earn choose karein.`,menu());
+    }
+    return;
   }
-  if(raw === "/help" || raw === "📖 Help" || raw === "Help") {
-    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points dekhein\n/redeem — Points redeem karein (500 points = ₹50)\n/refer — Referral link paayein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername / off — Channel join gate\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
+  if(/^\/help(?:@\w+)?$/i.test(raw) || raw === "📖 Help" || raw === "Help") {
+    await send(env, chat, `📖 <b>MS PRIYA BOT — Help</b>\n\n/start — Bot start karein\n/points — Apne points aur account dekhein\n/redeem — Points redeem karein (500 points = ₹50)\n/refer — Referral link paayein aur doston ko share karein\n/top — Leaderboard\n/groups — Apne group ki settings private chat se manage karein\n\n📢 <b>Access kaise milega?</b>\n1. /start dabayein.\n2. @FAN_GAMEXYT channel join karein.\n3. Verify Join dabayein.\n4. Join verify hone par welcome points aur main menu milega.\n5. Refer & Earn se referral link share kar sakte hain.\n\n🛡 <b>Group admin commands</b>\n/help — Group commands ki poori list\n/antispam on|off — Spam protection\n/filterlinks on|off — Link filter\n/welcome on|off — Welcome message\n/setwelcome TEXT — Welcome text\n/goodbye on|off — Goodbye message\n/setgoodbye TEXT — Goodbye text\n/filter WORD /unfilter WORD — Word filter\n/reports on|off — Reports\n/forcejoin @ChannelUsername — Group members ke liye channel join compulsory karein\n/forcejoin off — Force Join band karein\n/setrules TEXT — Group rules\n/warn, /mute, /unmute, /ban, /unban, /kick, /purge, /pin, /lock, /unlock\n\nGroup settings ko group mein commands se ya private chat mein /groups se manage karein.`);
     return;
   }
   if(raw === "/support" || raw === "🆘 Support" || raw === "Support") { await send(env, chat, `🆘 <b>Game Support</b>\n\nApni problem batane ke liye support bot kholein: ${HELP_BOT}`, { inline_keyboard: [[{ text: "💬 Open Game Support", url: HELP_LINK }]] }); return; }
   if(await handlePrivateGroupCommand(env, msg, raw)) return;
-  if(raw==="📢 Join Channel"){await requireJoin(env,chat,user.id);return;}
+  if(raw==="📢 Join Channel") {
+    if (await joined(env,user.id)) await send(env,chat,"✅ Aap FAN GAMEXYT channel join kar chuke hain. Main menu se My Points ya Refer & Earn choose karein.",menu());
+    else await requireJoin(env,chat,user.id);
+    return;
+  }
   const accessUser=await getJSON(env.KV_BINDING,key(`user:${user.id}`));
-  if(!accessUser?.joined){await requireJoin(env,chat,user.id);return;}
+  const currentlyJoined = await joined(env,user.id);
+  if(!currentlyJoined) {
+    if (accessUser?.joined) { accessUser.joined = false; await putJSON(env.KV_BINDING,key(`user:${user.id}`),accessUser); }
+    await requireJoin(env,chat,user.id);
+    return;
+  }
+  if(!accessUser?.joined) { await completeJoin(env,user,chat); return; }
   if(raw==="👤 My Points"||raw==="/points"){await myPoints(env,chat,user.id);return;}
   if(raw==="👥 Refer & Earn"||raw==="/refer"){
     const me=await tg(env,"getMe",{}); const link=`https://t.me/${me.username}?start=ref_${user.id}`;
@@ -746,9 +785,17 @@ export default {
     }
     if(request.method==="POST"&&url.pathname===`/webhook/${env.WEBHOOK_SECRET}`){
       let update;try{update=await request.json();}catch{return new Response("Bad JSON",{status:400});}
-      if(update.update_id!==undefined){const k=key(`update:${update.update_id}`);if(await env.KV_BINDING.get(k))return new Response("OK");await env.KV_BINDING.put(k,"1",{expirationTtl:UPDATE_TTL});}
-      try{await handleUpdate(env,update);}catch(e){console.error("Update error",e);}
-      return new Response("OK");
+      const updateKey = update.update_id !== undefined ? key(`update:${update.update_id}`) : null;
+      if (updateKey && await env.KV_BINDING.get(updateKey)) return new Response("OK");
+      try {
+        await handleUpdate(env, update);
+        // Mark processed only after the handler succeeds, so Telegram can retry failed updates.
+        if (updateKey) await env.KV_BINDING.put(updateKey, "1", { expirationTtl: UPDATE_TTL });
+        return new Response("OK");
+      } catch (e) {
+        console.error("Update error", e);
+        return new Response("Update handler failed", { status: 500 });
+      }
     }
     return new Response("Not found",{status:404});
   },
