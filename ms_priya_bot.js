@@ -227,17 +227,21 @@ function parseDuration(value, fallback = 600) {
   return Math.max(60, Math.min(n * ({m:60,h:3600,d:86400,w:604800}[m[2]]), 366 * 86400));
 }
 async function sendGroupsPanel(env, userId, chatId) {
-  const listed = await env.KV_BINDING.list({ prefix: key("groupmeta:") });
   const rows = [];
-  for (const item of listed.keys) {
-    const meta = await getJSON(env.KV_BINDING, item.name, {});
-    const groupId = String(meta.id || item.name.slice(key("groupmeta:").length));
-    if (await isGroupAdmin(env, groupId, userId)) {
-      rows.push([{ text: `⚙️ ${String(meta.title || "Telegram Group").slice(0, 45)}`, callback_data: `gsel:${groupId}` }]);
+  let cursor;
+  do {
+    const listed = await env.KV_BINDING.list({ prefix: key("groupmeta:"), ...(cursor ? { cursor } : {}) });
+    for (const item of listed.keys || []) {
+      const meta = await getJSON(env.KV_BINDING, item.name, {});
+      const groupId = String(meta.id || item.name.slice(key("groupmeta:").length));
+      if (await isGroupAdmin(env, groupId, userId)) {
+        rows.push([{ text: `⚙️ ${String(meta.title || "Telegram Group").slice(0, 45)}`, callback_data: `gsel:${groupId}` }]);
+      }
     }
-  }
+    cursor = listed.list_complete ? undefined : listed.cursor;
+  } while (cursor);
   if (!rows.length) {
-    await send(env, chatId, "⚙️ <b>Group Settings</b>\n\nAbhi aapka koi group register nahi hua, ya aap us group ke admin nahi hain. Pehle bot ko group mein add karein, admin banayein aur group mein koi message/command bhejein. Phir /groups kholein.");
+    await send(env, chatId, "⚙️ <b>Group Settings</b>\n\nAbhi group list nahi mili ya Telegram aapko group admin nahi bata raha. Confirm karein: bot group mein Admin ho, aap khud group ke Admin hon, aur bot ko group mein /help bhejein. Phir 10 second baad /groups try karein. Agar phir bhi na chale, group ka screenshot bhejein.");
     return;
   }
   await send(env, chatId, "⚙️ <b>Group Settings Panel</b>\n\nJis group ki settings badalni hain, use select karein:", { inline_keyboard: rows });
@@ -569,6 +573,23 @@ async function leaderboard(env,chatId) {
   await send(env,chatId,"🏆 <b>Top Points Leaderboard</b>\n\n"+(lines.join("\n")||"Abhi leaderboard khaali hai."),menu());
 }
 async function handleUpdate(env, update) {
+  // Register a group as soon as this bot is added or its status changes.
+  // This makes /groups work even if the first ordinary group message was missed.
+  if (update.my_chat_member) {
+    const change = update.my_chat_member;
+    const chat = change.chat;
+    const status = change.new_chat_member?.status;
+    if (chat && (chat.type === "group" || chat.type === "supergroup") && status !== "left" && status !== "kicked") {
+      await putJSON(env.KV_BINDING, key(`groupmeta:${chat.id}`), {
+        id: chat.id,
+        title: chat.title || "Telegram Group",
+        type: chat.type,
+        botStatus: status,
+        seen: Date.now()
+      });
+    }
+    return;
+  }
   if(update.callback_query){
     const q=update.callback_query; await tg(env,"answerCallbackQuery",{callback_query_id:q.id});
     const data=q.data||""; const chat=q.message.chat.id; const uid=q.from.id;
