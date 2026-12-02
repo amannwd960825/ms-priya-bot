@@ -986,7 +986,7 @@ async function handleUpdate(env, update) {
     return;
   }
   if (isAdmin(env, user.id) && (/^\/adminhelp(?:@\w+)?$/i.test(raw) || raw === "👑 Admin Help")) {
-    await send(env, chat, `👑 <b>MS PRIYA BOT — ADMIN HELP</b>\n\n<code>/addpoints USER_ID POINTS</code> — User ko points dein\n<code>/removepoints USER_ID POINTS</code> — User ke points hatayein\n<code>/users</code> — Registered users aur points dekhein\n<code>/codestock</code> — Available real redeem codes dekhein\n<code>/adminhelp</code> — Ye help dobara kholein\n\n🎁 <b>Real Redeem Code Stock</b>\n1. Ek .txt file bhejein; har line mein ek asli code ho.\n2. Bot upload ke baad added/duplicate count batayega.\n3. User request par Approve dabayein; bot stock se ek unused code bhejega.\n4. Stock khali ho to request pending rahegi; fake code nahi bheja jayega.\n\n💳 <b>UPI / Cash Withdrawal</b>\nYe feature filhaal Coming Soon hai. Abhi sirf TXT stock se Redeem Code diya jayega.\n\n⚠️ Admin private notification na aaye to bot chat kholkar /start bhejein. ADMIN_ID mein apni numeric Telegram ID rakhein.`);
+    await send(env, chat, `👑 <b>MS PRIYA BOT — ADMIN HELP</b>\n\n<code>/addpoints USER_ID POINTS</code> — User ko points dein\n<code>/removepoints USER_ID POINTS</code> — User ke points hatayein\n<code>/users</code> — Registered users aur points dekhein\n<code>/codestock</code> — Available real redeem codes dekhein\n<code>/bonusall 10</code> ya <code>/bonusall 20</code> — Sabhi registered users ko bonus dein\n<code>/adminhelp</code> — Ye help dobara kholein\n\n🎁 <b>Real Redeem Code Stock</b>\n1. Ek .txt file bhejein; har line mein ek asli code ho.\n2. Bot upload ke baad added/duplicate count batayega.\n3. User request par Approve dabayein; bot stock se ek unused code bhejega.\n4. Stock khali ho to request pending rahegi; fake code nahi bheja jayega.\n\n💳 <b>UPI / Cash Withdrawal</b>\nYe feature filhaal Coming Soon hai. Abhi sirf TXT stock se Redeem Code diya jayega.\n\n⚠️ Admin private notification na aaye to bot chat kholkar /start bhejein. ADMIN_ID mein apni numeric Telegram ID rakhein.`);
     return;
   }
   if (isAdmin(env, user.id) && /^\/bonusall(?:@\w+)?(?:\s|$)/i.test(raw)) {
@@ -1015,8 +1015,18 @@ async function handleUpdate(env, update) {
           continue;
         }
         const added = await creditOnce(env, profile.id, amount, "bonusall", `${campaignId}:${profile.id}`);
-        if (added) credited++;
-        else skipped++;
+        if (added) {
+          credited++;
+          // Notify each user only after their bonus has been credited.
+          const updated = await getJSON(env.KV_BINDING, key(`user:${profile.id}`));
+          try {
+            await send(env, profile.id,
+              `🎉 <b>BONUS RECEIVED!</b>\n\nआपको FAN GAMEX की तरफ़ से <b>+${amount} Bonus Points</b> मिले हैं।\n\n💎 <b>New Balance:</b> ${Number(updated?.points || 0)} Points\n\n❤️ Thanks for being with FAN GAMEX!\n<b>TEAM FAN GAMEX</b>`
+            );
+          } catch (e) {
+            console.error(`Bonus notification failed for ${profile.id}:`, e.message);
+          }
+        } else skipped++;
       }
       cursor = page.list_complete ? undefined : page.cursor;
     } while (cursor);
