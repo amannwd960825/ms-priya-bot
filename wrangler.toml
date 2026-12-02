@@ -5,3 +5,10 @@ compatibility_date = "2026-11-29"
 [[kv_namespaces]]
 binding = "KV_BINDING"
 id = "f6757120abfb4dd0a276cc96d2021388"
+
+[[durable_objects.bindings]]
+name = "REDEEM_STORE"
+class_name = "RedeemCodeStore"
+
+[vars]
+ADMIN_ID = "6485044738"
