@@ -1014,7 +1014,7 @@ async function handleUpdate(env, update) {
           skipped++;
           continue;
         }
-        const added = await creditOnce(env, profile.id, amount, "bonusall", campaignId);
+        const added = await creditOnce(env, profile.id, amount, "bonusall", `${campaignId}:${profile.id}`);
         if (added) credited++;
         else skipped++;
       }
