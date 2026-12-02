@@ -32,7 +32,8 @@ const ADMIN_PRIVATE_COMMANDS = [
   { command: "removepoints", description: "User ke points hatayein" },
   { command: "users", description: "Registered users dekhein" },
   { command: "adminhelp", description: "Admin commands aur help" },
-  { command: "codestock", description: "Available redeem codes dekhein" }
+  { command: "codestock", description: "Available redeem codes dekhein" },
+  { command: "bonusall", description: "Sabhi users ko 10 ya 20 bonus points dein" }
 ];
 const GROUP_COMMANDS = [
   { command: "help", description: "Group commands ki help" },
@@ -986,6 +987,43 @@ async function handleUpdate(env, update) {
   }
   if (isAdmin(env, user.id) && (/^\/adminhelp(?:@\w+)?$/i.test(raw) || raw === "👑 Admin Help")) {
     await send(env, chat, `👑 <b>MS PRIYA BOT — ADMIN HELP</b>\n\n<code>/addpoints USER_ID POINTS</code> — User ko points dein\n<code>/removepoints USER_ID POINTS</code> — User ke points hatayein\n<code>/users</code> — Registered users aur points dekhein\n<code>/codestock</code> — Available real redeem codes dekhein\n<code>/adminhelp</code> — Ye help dobara kholein\n\n🎁 <b>Real Redeem Code Stock</b>\n1. Ek .txt file bhejein; har line mein ek asli code ho.\n2. Bot upload ke baad added/duplicate count batayega.\n3. User request par Approve dabayein; bot stock se ek unused code bhejega.\n4. Stock khali ho to request pending rahegi; fake code nahi bheja jayega.\n\n💳 <b>UPI / Cash Withdrawal</b>\nYe feature filhaal Coming Soon hai. Abhi sirf TXT stock se Redeem Code diya jayega.\n\n⚠️ Admin private notification na aaye to bot chat kholkar /start bhejein. ADMIN_ID mein apni numeric Telegram ID rakhein.`);
+    return;
+  }
+  if (isAdmin(env, user.id) && /^\/bonusall(?:@\w+)?(?:\s|$)/i.test(raw)) {
+    const parts = raw.split(/\s+/);
+    const amount = Number(parts[1]);
+    if (![10, 20].includes(amount) || parts.length !== 2) {
+      await send(env, chat, "⚙️ Use karein: <code>/bonusall 10</code> ya <code>/bonusall 20</code>");
+      return;
+    }
+
+    // The admin message ID makes Telegram retries idempotent: the same command
+    // update cannot credit the same users twice if Telegram retries delivery.
+    const campaignId = `${chat}:${msg.message_id}`;
+    let cursor;
+    let credited = 0;
+    let skipped = 0;
+    do {
+      const page = await env.KV_BINDING.list({
+        prefix: key("user:"),
+        ...(cursor ? { cursor } : {})
+      });
+      for (const entry of page.keys) {
+        const profile = await getJSON(env.KV_BINDING, entry.name);
+        if (!profile || profile.id === undefined || profile.id === null) {
+          skipped++;
+          continue;
+        }
+        const added = await creditOnce(env, profile.id, amount, "bonusall", campaignId);
+        if (added) credited++;
+        else skipped++;
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+
+    await send(env, chat,
+      `🎉 <b>All Users Bonus Complete</b>\\n\\nBonus per user: <b>+${amount} points</b>\\nUsers credited: <b>${credited}</b>\\nSkipped/already credited: <b>${skipped}</b>\\n\\nHar registered user ke points balance mein bonus add kar diya gaya.`
+    );
     return;
   }
   if (isAdmin(env, user.id) && raw.startsWith("/addpoints")) {
