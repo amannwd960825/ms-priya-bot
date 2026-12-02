@@ -204,17 +204,22 @@ async function myPoints(env, chatId, userId) {
 🎁 Redeem: 100 points = ₹10`,menu());
 }
 
-async function addGenuineCodes(env, codes) {
-  let added = 0, duplicates = 0;
-  for (const rawCode of codes) {
-    const code = String(rawCode || "").trim();
-    if (!code || code.length > 160) continue;
+async function addGenuineCodes(env, lines) {
+  let added = 0, duplicates = 0, invalid = 0;
+  for (const rawLine of lines) {
+    const line = String(rawLine || "").trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = line.match(/^(\d+)\s*\|\s*(.+)$/);
+    if (!match) { invalid++; continue; }
+    const rupees = Number(match[1]);
+    const code = match[2].trim();
+    if (!Number.isInteger(rupees) || rupees < 10 || rupees > 100000 || rupees % 10 !== 0 || !code || code.length > 160) { invalid++; continue; }
     const stockKey = key(`gpcode:${encodeURIComponent(code)}`);
     if (await env.KV_BINDING.get(stockKey)) { duplicates++; continue; }
-    await putJSON(env.KV_BINDING, stockKey, { code, status: "AVAILABLE", added: Date.now() });
+    await putJSON(env.KV_BINDING, stockKey, { code, rupees, status: "AVAILABLE", added: Date.now() });
     added++;
   }
-  return { added, duplicates };
+  return { added, duplicates, invalid };
 }
 async function importCodesFromTxtDocument(env, document) {
   const fileName = String(document.file_name || "").trim();
@@ -226,10 +231,10 @@ async function importCodesFromTxtDocument(env, document) {
   if (!response.ok) throw new Error("TXT file download nahi ho payi.");
   const text = await response.text();
   if (!text.trim()) throw new Error("TXT file khaali hai.");
-  const codes = text.replace(/^\uFEFF/, "").split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
-  if (!codes.length) throw new Error("TXT file mein koi code nahi mila.");
-  if (codes.length > 5000) throw new Error("Ek file mein maximum 5000 codes add kar sakte hain.");
-  return addGenuineCodes(env, codes);
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+  if (!lines.length) throw new Error("TXT file mein koi code nahi mila.");
+  if (lines.length > 5000) throw new Error("Ek file mein maximum 5000 lines add kar sakte hain.");
+  return addGenuineCodes(env, lines);
 }
 async function availableCodeKeys(env) {
   const prefix = key("gpcode:");
@@ -242,15 +247,22 @@ async function availableCodeKeys(env) {
   return keys;
 }
 async function countAvailableCodes(env) {
-  const keys = await availableCodeKeys(env); let count = 0;
-  for (const k of keys) { const item = await getJSON(env.KV_BINDING, k); if (item?.status === "AVAILABLE") count++; }
-  return count;
+  const keys = await availableCodeKeys(env);
+  const counts = {};
+  for (const stockKey of keys) {
+    const item = await getJSON(env.KV_BINDING, stockKey);
+    if (item?.status === "AVAILABLE" && Number.isFinite(Number(item.rupees))) {
+      const value = String(Number(item.rupees));
+      counts[value] = (counts[value] || 0) + 1;
+    }
+  }
+  return counts;
 }
 async function createRedeemRequest(env, chatId, userId, points, method) {
   const u=await getJSON(env.KV_BINDING,key(`user:${userId}`),{points:0});
   const balance=Number(u.points||0);
   points=Number(points);
-  if (!Number.isFinite(points) || points < REDEEM_MIN_POINTS || points > balance) {
+  if (!Number.isFinite(points) || !Number.isInteger(points) || points < REDEEM_MIN_POINTS || points > balance) {
     await send(env,chatId,`❌ Minimum 100 points chahiye aur aapke balance se zyada redeem nahi kar sakte. Balance: ${balance.toFixed(1)} points.`);
     return;
   }
@@ -260,36 +272,36 @@ async function createRedeemRequest(env, chatId, userId, points, method) {
     return;
   }
   const rupees=Number((points * RUPEES_PER_100_POINTS / 100).toFixed(2));
-  const requiredCodes = method === "code" ? points / 100 : 0;
   if (method === "code") {
-    if (!Number.isInteger(points) || !Number.isInteger(requiredCodes) || requiredCodes < 1) {
+    if (points % 100 !== 0 || !Number.isInteger(rupees)) {
       await send(env,chatId,"❌ Redeem Code ke liye points 100 ke multiple mein hone chahiye: 100, 200, 300...",menu());
       return;
     }
-    const stock = await countAvailableCodes(env);
-    if (stock < requiredCodes) {
-      await send(env,chatId,`🔴 <b>SOLD OUT</b>\n\nIs redeem ke liye ${requiredCodes} code(s) chahiye, lekin abhi sirf ${stock} available hain. Points deduct nahi hue. Stock aane par dobara try karein.`,menu());
+    const stockCounts = await countAvailableCodes(env);
+    if (Number(stockCounts[String(rupees)] || 0) < 1) {
+      await send(env,chatId,`⏳ <b>STOCK SOLD</b>\n\nAbhi ₹${rupees} ka redeem code available nahi hai.\nKripya 24 hours wait karein aur dobara try karein.`,menu());
+      if (env.ADMIN_ID) {
+        await send(env,env.ADMIN_ID,`⚠️ <b>REDEEM STOCK SOLD</b>\nUser ID: <code>${userId}</code>\nName: <b>${esc(u.name || "Telegram User")}</b>\nRequested: ₹${rupees}\nPoints: ${points}\nAvailable ₹${rupees} codes: 0\n\nUser ke points deduct nahi hue.`);
+      }
       return;
     }
   }
   const requestId = method === "code" ? `GPREQ-${userId}-${Date.now()}` : `CASH-${userId}-${Date.now()}`;
-  const item={requestId,user_id:userId,rupees,points,status:"PENDING_ADMIN",method,upiId:method==="upi"?u.upiId:null,created:Date.now()};
+  const item={requestId,user_id:userId,rupees,points,status:"PENDING_ADMIN",method,upiId:method==="upi"?u.upiId:null,created:Date.now(),pointsDeducted:false};
   if (method !== "code") {
     u.points=Number((balance-points).toFixed(2));
     await putJSON(env.KV_BINDING,key("user:"+userId),u);
     item.pointsDeducted = true;
-  } else {
-    item.pointsDeducted = false;
   }
   await putJSON(env.KV_BINDING,key("redeem:"+requestId),item);
   await env.KV_BINDING.put(key(`redeemuser:${userId}:${Date.now()}`),JSON.stringify(item));
   const userText=method==="code"
-    ? `🎁 <b>Redeem Code Request Submitted</b>\nPoints: ${points}\nValue: ₹${rupees}\nCodes: ${requiredCodes}\nRequest ID: <code>${requestId}</code>\nStatus: <b>Pending Approval</b>`
+    ? `🎁 <b>Redeem Code Request Submitted</b>\nPoints: ${points}\nValue: ₹${rupees}\nStatus: <b>Pending Approval</b>\n\nAapka redeem request mil gaya hai. Approval ke baad aapko aapka redeem code bhej diya jayega.`
     : `💵 <b>Cash Withdrawal Request</b>\nPoints: ${points}\nAmount: ₹${rupees}\nUPI ID: <code>${esc(u.upiId)}</code>\nStatus: Admin approval pending. Admin UPI se payment karke Paid confirm karega.`;
   await send(env,chatId,userText,menu());
   if(env.ADMIN_ID) {
     const adminText=method==="code"
-      ? `🧾 <b>New Genuine Redeem Code Request</b>\nUser: <code>${userId}</code>\nPoints: ${points}\nValue: ₹${rupees}\nCodes required: ${requiredCodes}\nRequest: <code>${requestId}</code>\nAvailable code stock: ${await countAvailableCodes(env)}`
+      ? `🧾 <b>New Redeem Code Request</b>\nUser: <code>${userId}</code>\nPoints: ${points}\nValue: ₹${rupees}\nRequest: <code>${requestId}</code>\nAvailable ₹${rupees} stock: ${Number((await countAvailableCodes(env))[String(rupees)] || 0)}`
       : `💵 <b>New Cash Withdrawal Request</b>\nUser: <code>${userId}</code>\nPoints: ${points}\nAmount: ₹${rupees}\nUPI ID: <code>${esc(u.upiId)}</code>\nRequest: <code>${requestId}</code>\nApprove karne ke baad UPI se manually payment karein.`;
     await send(env,env.ADMIN_ID,adminText,{inline_keyboard:[[{text:"✅ Approve",callback_data:`approve:${requestId}`},{text:"❌ Reject",callback_data:`reject:${requestId}`}]]});
   }
@@ -923,46 +935,50 @@ async function handleUpdate(env, update) {
           await send(env,chat,"⚠️ User ke paas required points nahi hain. Required: "+item.points+"; Available: "+currentBalance.toFixed(1)+". Request pending rahegi.");
           return;
         }
-        const requiredCodes=Number(item.points)/100;
-        if(!Number.isInteger(requiredCodes)||requiredCodes<1||Number(item.rupees)!==requiredCodes*10){
+        const expectedRupees=Number(item.points) * RUPEES_PER_100_POINTS / 100;
+        if(!Number.isInteger(Number(item.points)) || Number(item.points)%100!==0 || Number(item.rupees)!==expectedRupees){
           await send(env,chat,"⚠️ Request ki points/value calculation sahi nahi hai. Is request ko approve na karein.");
           return;
         }
         const stockKeys=await availableCodeKeys(env);
-        const available=[];
+        let availableEntry=null;
         for(const stockKey of stockKeys){
           const candidate=await getJSON(env.KV_BINDING,stockKey);
-          if(candidate?.status==="AVAILABLE") available.push({stockKey,item:candidate});
-          if(available.length>=requiredCodes) break;
+          if(candidate?.status==="AVAILABLE" && Number(candidate.rupees)===Number(item.rupees)){
+            availableEntry={stockKey,item:candidate};
+            break;
+          }
         }
-        if(available.length<requiredCodes){
-          await send(env,chat,`🔴 SOLD OUT: Is request ke liye ${requiredCodes} ₹10 codes chahiye, lekin sirf ${available.length} available hain. User ke points deduct nahi hue.`);
-          await send(env,item.user_id,`🔴 <b>SOLD OUT</b>\n\nIs redeem ke liye abhi enough code stock available nahi hai. Points deduct nahi hue. Stock aane par dobara try karein.`);
+        if(!availableEntry){
+          await send(env,chat,`⏳ STOCK SOLD: ₹${item.rupees} ka code ab available nahi hai. User ke points deduct nahi hue.`);
+          await send(env,item.user_id,`⏳ <b>STOCK SOLD</b>\n\nAbhi ₹${item.rupees} ka redeem code available nahi hai.\nKripya 24 hours wait karein aur dobara try karein.`);
+          item.status="STOCK_SOLD"; item.reviewed=Date.now();
+          await putJSON(env.KV_BINDING,key(`redeem:${requestId}`),item);
           return;
         }
-        // Mark all required codes as assigned, deliver them, and deduct points only after delivery succeeds.
-        for(const entry of available){
-          entry.item.status="ASSIGNED"; entry.item.assignedTo=item.user_id; entry.item.assignedRequest=requestId; entry.item.assignedAt=Date.now();
-          await putJSON(env.KV_BINDING,entry.stockKey,entry.item);
-        }
-        const deliveredCodes=available.map(entry=>entry.item.code);
-        const deliveryText=`🎉 <b>Redeem Approved — Your Code(s)</b>\n\n${deliveredCodes.map((code,index)=>`${index+1}. <code>${esc(code)}</code>`).join("\n")}\n\nPoints used: ${item.points}\nValue: ₹${item.rupees}\nStatus: <b>Approved</b>\nRequest ID: <code>${requestId}</code>\n\nGoogle Play mein code(s) redeem karein.`;
+        // Assign exactly one code of the requested denomination; deduct points only after Telegram delivery succeeds.
+        availableEntry.item.status="ASSIGNED";
+        availableEntry.item.assignedTo=item.user_id;
+        availableEntry.item.assignedRequest=requestId;
+        availableEntry.item.assignedAt=Date.now();
+        await putJSON(env.KV_BINDING,availableEntry.stockKey,availableEntry.item);
+        const deliveredCode=availableEntry.item.code;
+        const deliveryText=`🎉 <b>Redeem Approved — Your Code</b>\n\n<code>${esc(deliveredCode)}</code>\n\nPoints used: ${item.points}\nValue: ₹${item.rupees}\nStatus: <b>Approved</b>\nRequest ID: <code>${requestId}</code>\n\nGoogle Play mein code redeem karein.`;
         try{
           await send(env,item.user_id,deliveryText);
         }catch(deliveryError){
-          for(const entry of available){
-            entry.item.status="AVAILABLE"; delete entry.item.assignedTo; delete entry.item.assignedRequest; delete entry.item.assignedAt;
-            await putJSON(env.KV_BINDING,entry.stockKey,entry.item);
-          }
+          availableEntry.item.status="AVAILABLE";
+          delete availableEntry.item.assignedTo; delete availableEntry.item.assignedRequest; delete availableEntry.item.assignedAt;
+          await putJSON(env.KV_BINDING,availableEntry.stockKey,availableEntry.item);
           await send(env,chat,"⚠️ User ko code deliver nahi ho paya. Points deduct nahi hue aur stock release kar diya gaya.");
           return;
         }
         currentUser.points=Number((currentBalance-Number(item.points||0)).toFixed(2));
         await putJSON(env.KV_BINDING,key("user:"+item.user_id),currentUser);
         item.pointsDeducted=true; item.status="APPROVED"; item.reviewed=Date.now();
-        item.deliveredCodes=deliveredCodes; item.deliveredCode=deliveredCodes.join("\n");
+        item.deliveredCodes=[deliveredCode]; item.deliveredCode=deliveredCode;
         await putJSON(env.KV_BINDING,key(`redeem:${requestId}`),item);
-        await send(env,chat,`✅ Redeem approved. ${deliveredCodes.length} code(s) delivered; ${item.points} points deducted. Request: <code>${requestId}</code>`);
+        await send(env,chat,`✅ Redeem approved. One ₹${item.rupees} code delivered; ${item.points} points deducted. Request: <code>${requestId}</code>`);
         return;
       }
       item.status="WAITING_PAYMENT"; item.reviewed=Date.now(); await putJSON(env.KV_BINDING,key(`redeem:${requestId}`),item);
@@ -985,9 +1001,11 @@ async function handleUpdate(env, update) {
     }
     try {
       const result = await importCodesFromTxtDocument(env, msg.document);
-      await send(env, chat, "✅ <b>Redeem Code TXT Uploaded</b>\n\nFile: <code>" + esc(msg.document.file_name || "codes.txt") + "</code>\nAdded: <b>" + result.added + "</b>\nDuplicate skipped: <b>" + result.duplicates + "</b>\nAvailable stock: <b>" + await countAvailableCodes(env) + "</b>\n\nHar 100 points par 1 ₹10 code diya jayega. Admin approval aur successful delivery ke baad hi points deduct honge.");
+      const stock = await countAvailableCodes(env);
+      const stockText = Object.keys(stock).sort((a,b)=>Number(a)-Number(b)).map(v=>`₹${v}: ${stock[v]}`).join("\n") || "Abhi stock khaali hai.";
+      await send(env, chat, "✅ <b>Redeem Code TXT Uploaded</b>\n\nFile: <code>" + esc(msg.document.file_name || "codes.txt") + "</code>\nAdded: <b>" + result.added + "</b>\nDuplicate skipped: <b>" + result.duplicates + "</b>\nInvalid lines: <b>" + result.invalid + "</b>\n\n<b>Available stock:</b>\n" + stockText + "\n\nHar request par usi value ka ek code diya jayega.");
     } catch (e) {
-      await send(env, chat, "❌ TXT upload fail: " + esc(e.message) + "\nFile .txt format mein aur 2 MB se chhoti honi chahiye. Har line par ek code rakhein.");
+      await send(env, chat, "❌ TXT upload fail: " + esc(e.message) + "\nHar line ka format: VALUE|REDEEM_CODE (jaise 20|ABCD-1234). File .txt aur 2 MB se chhoti honi chahiye.");
     }
     return;
   }
@@ -1019,12 +1037,16 @@ async function handleUpdate(env, update) {
   if(raw === "/support" || raw === "🆘 Support" || raw === "Support") { await send(env, chat, `🆘 <b>Game Support</b>\n\nApni problem batane ke liye support bot kholein: ${HELP_BOT}`, { inline_keyboard: [[{ text: "💬 Open Game Support", url: HELP_LINK }]] }); return; }
   if(isAdmin(env,user.id) && /^\/addcodes(?:@\w+)?(?:\s|$)/i.test(raw)){
     const payload=raw.replace(/^\/addcodes(?:@\w+)?/i,"").trim();
-    if(!payload){await send(env,chat,"📄 Apni .txt file bot ko upload karein. Har line par ek genuine redeem code hona chahiye. Blank lines aur # se shuru comments ignore honge. File maximum 2 MB / 5000 codes.");return;}
-    const result=await addGenuineCodes(env,payload.split(/\r?\n|[,;]+/));
-    await send(env,chat,`✅ Code stock update ho gaya.\nAdded: ${result.added}\nDuplicate: ${result.duplicates}\nAvailable stock: ${await countAvailableCodes(env)}`);return;
+    if(!payload){await send(env,chat,"📄 TXT file upload karein. Har line ka format VALUE|REDEEM_CODE rakhein. Example: 10|CODE10, 20|CODE20. Blank lines aur # comments ignore honge. Maximum 2 MB / 5000 lines.");return;}
+    const result=await addGenuineCodes(env,payload.split(/\r?\n/));
+    const stock=await countAvailableCodes(env);
+    const stockText=Object.keys(stock).sort((a,b)=>Number(a)-Number(b)).map(v=>`₹${v}: ${stock[v]}`).join("\n") || "Abhi stock khaali hai.";
+    await send(env,chat,`✅ Code stock update ho gaya.\nAdded: ${result.added}\nDuplicate: ${result.duplicates}\nInvalid lines: ${result.invalid}\n\n<b>Available stock:</b>\n${stockText}`);return;
   }
   if(isAdmin(env,user.id) && /^\/codes(?:@\w+)?$/i.test(raw)){
-    await send(env,chat,`🎁 Available genuine code stock: <b>${await countAvailableCodes(env)}</b>\nCodes add karne ke liye /addcodes ke baad har line par ek genuine code bhejein.`);return;
+    const stock=await countAvailableCodes(env);
+     const stockText=Object.keys(stock).sort((a,b)=>Number(a)-Number(b)).map(v=>`₹${v}: ${stock[v]}`).join("\n") || "Abhi koi available code nahi hai.";
+     await send(env,chat,`🎁 <b>Available Redeem Stock</b>\n\n${stockText}\n\nCodes add karne ke liye VALUE|REDEEM_CODE format wali TXT file upload karein.`);return;
   }
   const redeemFlow=await getJSON(env.KV_BINDING,key(`redeemflow:${user.id}`));
   if(redeemFlow && raw && !raw.startsWith("/")){
