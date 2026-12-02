@@ -1,3 +1,6 @@
+// MS PRIYA BOT — FIXED DEPLOYMENT VERSION
+// This is the complete JavaScript source. Copy it into ms_priya_bot.js in GitHub.
+
 // MS PRIYA BOT — standalone Points, Referral, Redeem and Help system
 // Cloudflare Worker + KV binding: KV_BINDING
 // Required secrets: BOT_TOKEN, ADMIN_ID, WEBHOOK_SECRET, SETUP_SECRET
@@ -302,7 +305,7 @@ async function createRedeemRequest(env, chatId, userId, points, method) {
   await putJSON(env.KV_BINDING,key("redeem:"+requestId),item);
   await env.KV_BINDING.put(key(`redeemuser:${userId}:${Date.now()}`),JSON.stringify(item));
   const userText=method==="code"
-    ? `🎁 <b>Redeem Code Request Submitted</b>\nPoints: ${points}\nValue: ₹${rupees}\nStatus: <b>Pending Approval</b>\n\nAapka redeem request mil gaya hai. Approval ke baad aapko aapka redeem code bhej diya jayega.`
+    ? `🎁 <b>Redeem Request Received!</b>\n\n💰 Points: ${points}\n🎟️ Redeem Value: ₹${rupees}\n⏳ Status: <b>Processing</b>\n\n✨ Aapka Redeem Code taiyar kiya ja raha hai. Milte hi yahin bhej diya jayega.`
     : `💵 <b>Cash Withdrawal Request</b>\nPoints: ${points}\nAmount: ₹${rupees}\nUPI ID: <code>${esc(u.upiId)}</code>\nStatus: Admin approval pending. Admin UPI se payment karke Paid confirm karega.`;
   await send(env,chatId,userText,menu());
   if(env.ADMIN_ID) {
@@ -1252,6 +1255,20 @@ Naye user ko ${NEW_USER_POINTS} welcome points milenge.`,{inline_keyboard:[[{tex
   if(!u.joined){await requireJoin(env,chat,user.id);return;}
   await send(env,chat,"Menu se option choose karein ya /help likhein.",menu());
 }
+// Compatibility export for the Durable Object class already registered in Cloudflare.
+// The current bot stores redeem stock in KV_BINDING and does not call REDEEM_STORE.
+// Keep this class exported so Cloudflare can publish new Worker versions without
+// removing the existing Durable Object class registration or its stored data.
+export class RedeemCodeStore {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+  async fetch(request) {
+    return new Response("RedeemCodeStore is retained for deployment compatibility; this bot version uses KV_BINDING.", { status: 501 });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url=new URL(request.url);
